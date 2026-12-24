@@ -34,6 +34,39 @@ MTL_DEBUG_LAYER=1 ./tests/benchmark.sh --stress
 | ultra120 | 120 | Ultra | Temporal | 2 |
 | stress240 | 240 | Ultra with ReSTIR and split BLAS | Temporal | 2 |
 
+### Ultra profile
+
+Run `./tests/benchmark.sh --ultra` to measure 1280×960 Ultra in a window.
+The script verifies the active feature flags and checks the GPU and audio
+counters. Use `MTL_DEBUG_LAYER=1 ./tests/benchmark.sh --offscreen --ultra`
+for an additional Metal API validation run. Frame interpolation runs as an
+encode-only experiment. The benchmark counts completed renders.
+
+To use this profile in the game, set the following keys in
+`id1/metal_quake.cfg` with the app closed. Preserve unrelated settings.
+
+```text
+rt_enabled 1
+rt_quality 4
+metalfx_scale 4.000
+metalfx_mode 2
+neural_denoise 1
+ssao_enabled 1
+edr_enabled 1
+underwater_fx 1
+liquid_glass_ui 1
+high_contrast_hud 1
+crt_mode 1
+chromatic_aberration 1
+```
+
+Set `vid_rtx 1`, `r_svgf 2`, `r_restir 1`, `r_rt_split_blas 1`,
+`r_frameinterp 1` and `vid_vsync 0` on separate lines in `id1/autoexec.cfg`.
+Restart to reallocate the RT textures. Keep the regular single-player
+frame cap during play.
+
+### Other profiles
+
 For uncapped windowed runs, use `./tests/benchmark.sh --max`. It compares
 medium and ultra at several internal resolutions, then low RT and classic
 software rendering. Use `--fast` for just the last two. The `--tune` suite

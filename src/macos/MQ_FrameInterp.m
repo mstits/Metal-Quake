@@ -7,17 +7,8 @@
  * shim imports the real MetalFX ObjC headers and exposes a small C
  * API that the renderer calls through.
  *
- * Usage pattern from vid_metal.cpp:
- *   void* fi = MQ_FI_Create(device, rtW, rtH, pixelFormat);
- *   ...
- *   MQ_FI_Encode(fi, cmdBuf, currentColor, prevColor, motion, depth,
- *                outputTexture, (currentTimestamp - prevTimestamp) * 0.5);
- *   MQ_FI_Release(fi);
- *
- * Frame Interpolation synthesizes a new frame between two rendered
- * frames; the output texture gets presented to the drawable alongside
- * the real frames, doubling perceived refresh. Requires macOS 15+
- * (which is always true on macOS 26 host).
+ * The renderer encodes an intermediate RT image for profiling. Only the
+ * original rendered frames are presented and counted in FPS measurements.
  */
 
 #import <Foundation/Foundation.h>
@@ -75,7 +66,7 @@ void MQ_FI_Release(void *interpPtr) {
 int MQ_FI_Encode(void *interpPtr, void *cmdBufPtr,
                  void *currentColorPtr, void *prevColorPtr,
                  void *motionPtr, void *depthPtr,
-                 void *outputPtr, float timeStepInSeconds) {
+                 void *outputPtr, float timeStepInSeconds, int resetHistory) {
 #if MQ_FI_AVAILABLE
     if (!interpPtr || !cmdBufPtr) return -1;
     if (@available(macOS 15.0, *)) {
@@ -88,9 +79,11 @@ int MQ_FI_Encode(void *interpPtr, void *cmdBufPtr,
         interp.outputTexture       = (__bridge id<MTLTexture>)outputPtr;
         interp.motionVectorScaleX  = 1.0f;
         interp.motionVectorScaleY  = 1.0f;
-        // timeStep expresses how far between the two input frames the
-        // interpolated frame should land. 0.5 = halfway (classic 60→120
-        // synthesis); 0.33 / 0.66 pairs would give 60→180, etc.
+        interp.shouldResetHistory = resetHistory != 0;
+        interp.nearPlane = 0.1f;
+        interp.farPlane = 100000.f;
+        interp.fieldOfView = 90.f;
+        interp.aspectRatio = (float)interp.colorTexture.width / interp.colorTexture.height;
         interp.deltaTime            = timeStepInSeconds;
         [interp encodeToCommandBuffer:cmdBuf];
         return 0;
@@ -99,7 +92,7 @@ int MQ_FI_Encode(void *interpPtr, void *cmdBufPtr,
     (void)interpPtr; (void)cmdBufPtr;
     (void)currentColorPtr; (void)prevColorPtr;
     (void)motionPtr; (void)depthPtr;
-    (void)outputPtr; (void)timeStepInSeconds;
+    (void)outputPtr; (void)timeStepInSeconds; (void)resetHistory;
     return -1;
 }
 

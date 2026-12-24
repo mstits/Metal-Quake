@@ -1,14 +1,10 @@
 # Metal Quake
 
-### A port of Quake to native Apple technologies.
+A native Apple Silicon port by **mstits**.
 
 > *A technical proof of concept exploring the rebuilding of a classic rendering and input engine entirely on Apple-native frameworks.*
 
-
-
-
 https://github.com/user-attachments/assets/02becaa7-26ac-405a-abb8-07c354343af2
-
 
 ---
 
@@ -23,7 +19,7 @@ This is an **active work-in-progress** that acts as a testbed for Apple platform
 - **Rendering**: Implements a hybrid architecture. When `vid_rtx 1` is active, BSP geometry and dynamic lights are path-traced in Metal. The original software renderer is maintained in parallel to establish precise Z-buffer depth, allowing software-rendered particles and sprites to correctly occlude against the ray-traced world before being composited onto the Metal view. A hardware Mesh Shader (`MTL::MeshRenderPipelineDescriptor`) fallback exists for ultra-fast traditional rasterization.
 - **Parallel Encoding**: The main render loop utilizes `dispatch_apply` to split the encoding of heavy GPU compute tasks (Raytracing, Denoising) and Render tasks (Compositing, UI) across multiple Apple Silicon P-cores concurrently. Thread-safe GPU synchronization is handled via `MTLSharedEvent`.
 - **Input Robustness**: Mouse look exclusively relies on raw `CGEvent` deltas and programmatic cursor warping, forcefully establishing window focus to survive system-level event hijacking (such as `Cmd+Tab` or macOS screenshot overlays).
-- **Post-Processing**: 12-stage GPU fragment shader pipeline with CRT scanlines, Liquid Glass HUD, SSAO, EDR/HDR, ACES tonemapping, depth of field, bloom, and underwater warp — all hot-toggleable from the in-game Video Options menu.
+- **Post-Processing**: 12-stage GPU fragment shader pipeline with CRT scanlines, Liquid Glass HUD, SSAO, EDR highlight expansion, ACES tonemapping, depth of field, bloom, and underwater warp — all hot-toggleable from the in-game Video Options menu.
 - **GPU Denoising**: `MPSImageGaussianBlur` (with bilateral à-trous fallback) runs entirely on the GPU against the RT output texture — no CPU round-trip. A trained Real-ESRGAN model is not yet loaded; the `MPSGraph` upscaler path currently performs bilinear 4× as a stand-in, ready to swap in trained weights without touching call sites.
 
 ---
@@ -40,7 +36,7 @@ Features are categorized honestly:
 | --- | --- | --- | --- |
 | **Rendering** | Metal | Shipped | Metal device, texture pipeline, unified compositor with software elements |
 | **Ray Tracing** | Metal RT | Shipped | BLAS from BSP geometry, RT intersection, dynamic GI + emissive surfaces |
-| **Post-Processing** | Metal Fragment | Shipped | CRT scanlines, Liquid Glass HUD, SSAO, EDR/HDR, ACES tonemapping, DoF, bloom |
+| **Post-Processing** | Metal Fragment | Shipped | CRT scanlines, Liquid Glass HUD, SSAO, EDR highlight expansion, ACES tonemapping, DoF, bloom |
 | **Upscaling** | MetalFX | Shipped | Spatial (320→1280) + Temporal (640→1280) with Halton jitter |
 | **Legacy Audio** | Core Audio | Shipped | Lock-free ring buffer, async pull model |
 | **Spatial Audio** | PHASE | Shipped | Physically-modeled sound with BSP triangle-mesh occluder, per-environment distance model (water/slime/lava/air), raw PCM float32 conversion |
@@ -52,14 +48,14 @@ Features are categorized honestly:
 | **UI** | SwiftUI | Shipped | NSPanel launcher overlay, full settings bridge to engine cvars |
 | **Settings Sync** | UserDefaults | Shipped | Cross-syncs `@AppStorage` values to engine variables; all 28 struct fields round-trip to `id1/metal_quake.cfg` on engine start/stop |
 | **SVGF Denoise** | Compute | Shipped | `r_svgf` cvar: mode 1 temporal reprojection, mode 2 full variance-guided (RG16F moments + R16F variance + dedicated `svgfVariance` kernel) |
-| **Frame Interpolation** | MetalFX | Shipped | Real `MTLFXFrameInterpolator` encode pass via `MQ_FrameInterp.m` ObjC shim; `r_frameinterp` cvar |
+| **Frame Interpolation** | MetalFX | Experimental | `r_frameinterp 1` encodes an intermediate image for profiling. Only rendered frames are presented. |
 | **BLAS Split** | Metal RT | Shipped | `r_rt_split_blas` cvar: world BLAS cached per map + entity BLAS per frame + 2-instance IAS with per-instance metadata offsets for correct TriTexInfo lookup |
 | **ReSTIR DI** | Compute | Shipped | `r_restir` cvar: CPU builds emissive-triangle list from 8×8 atlas-grid sampling; shader does 4-candidate RIS **plus temporal (motion-reprojected) and spatial (neighbor) reservoir reuse** persisted in ping-pong device buffers — true ReSTIR, converging with one shadow ray per pixel |
 | **Argument Buffers** | Metal | Shipped | 6 RT device pointers (vertices, indices, triTexInfos, dynLights, instanceOffsets, emissiveTris) wrapped in a single `MTLArgumentEncoder` buffer at slot 5 with per-resource `useResource:` annotation |
 | **PostFX Function Constants** | Metal | Shipped | 5 `[[function_constant]]` toggles (SSAO, CRT, Liquid Glass, chromatic aberration, high-contrast HUD); a settings-mask-keyed pipeline cache builds + selects the specialized variant each frame so disabled stages are dead-code-eliminated, not runtime-branched |
 | **GPU Denoising** | MPS / MPSGraph | Shipped | Bilateral à-trous (primary) + MPSImageGaussianBlur (opt-in via `MQ_MPS_DENOISE=1` env) |
 | **CoreML Upscaler** | MLModel + ANE | Shipped | `MLModel.modelWithContentsOfURL:` loads `MQ_RealESRGAN.mlmodelc` and runs on ANE at 320×240 baked input; MPSGraph (bilinear + unsharp conv) fallback for other sizes |
-| **MetalFX Temporal** | MetalFX | Shipped | 640×480 → 1280×960 upscale with Halton(2,3) jitter + RT depth + motion vectors |
+| **MetalFX Temporal** | MetalFX | Shipped | Configurable RT resolution with Halton jitter, depth and pixel-space motion vectors |
 | **MTLResidencySet** | Metal | Shipped | macOS 15+ pins atlas + meshlet buffers as resident via `MQ_Residency.m` shim |
 | **Mesh Shaders** | Metal 3.1 | Shipped | High-poly BSP clustering with Object-Shader frustum culling + distance-based LOD |
 | **BLAS Refit** | Metal RT | Shipped | `refitAccelerationStructure` on stable-topology frames (3-5× faster than rebuild) |
@@ -73,16 +69,35 @@ Features are categorized honestly:
 
 ## Performance
 
-Benchmarked on M4 Max, 640×480 internal RT resolution -> 1280x960 MetalFX display resolution:
+### 1280×960 Ultra on M4 Max
 
-| Demo | FPS | Description |
-| --- | --- | --- |
-| demo1 (e1m1) | **~180-220** | The Slipgate Complex — tight corridors |
-| demo2 (e1m4) | **~250+** | The Grisly Grotto — large open caverns |
-| demo3 (loop) | **~180-260** | Mixed indoor/outdoor geometry |
+Run `./tests/benchmark.sh --ultra` after building. The test plays `demo1`
+on `e1m3` using temporary settings. It warms up for one second and measures
+eight seconds of GPU frame completions with VSync and the engine cap off.
 
-> [!NOTE]
-> These benchmarks reflect the engine running at full tilt: Path-Traced GI, Neural Denoising, MetalFX Temporal Upscaling, ACES Tonemapping, CRT Scanlines, and Parallel Command Encoding all active.
+| Windowed run | Average FPS | Best second | Median interval | 99th percentile |
+|---|---:|---:|---:|---:|
+| Gameplay | 115.0 | 121 | 8.34 ms | 15.89 ms |
+| During screenshot capture | 108.1 | 121 | 8.34 ms | 18.50 ms |
+
+The ray tracer rendered at 1280×960. MetalFX Temporal used the same size,
+and the compositor wrote to a 2560×1920 Retina drawable. The software HUD
+and particle buffer remained 320×240. Both runs completed with zero GPU
+command errors and zero missing Core Audio frames. Other maps and machines
+may have different frame times.
+
+Ultra uses RT quality 4, SVGF 2, bilateral denoising, ReSTIR, split BLAS
+and the MetalFX interpolation encode pass. It enables SSAO, CRT, glass and
+high-contrast HUD effects, chromatic aberration, underwater effects and
+EDR highlight expansion. The BGRA8 output limits highlight range. Mesh
+rasterization is an alternative to RT. Generated images do not contribute
+to the displayed FPS.
+
+For render throughput without window presentation, run
+`./tests/benchmark.sh --offscreen --ultra`. See the [benchmark guide](tests/README.md)
+for the other profiles and instructions for normal gameplay. With the same
+settings, the offscreen run averaged 202.6 FPS and peaked at 231 FPS over
+one second. These figures measure throughput without window presentation.
 
 ---
 
@@ -112,7 +127,7 @@ flowchart TB
         Kernel[raytraceMain compute]
         SVGF[SVGF reproject + variance]
         Bilateral[Bilateral atrous]
-        MFX[MetalFX Temporal + Frame Interp]
+        MFX[MetalFX Temporal]
     end
 
     subgraph Composite[Composite + PostFX fragment]
@@ -135,6 +150,7 @@ flowchart TB
     MQ -->|bridge sync| Host
     Host --> Physics --> BSPWalk --> Soft
     Host --> Build --> IAS --> Kernel --> SVGF --> Bilateral --> MFX
+    Bilateral --> FI[Optional interpolation encode]
 
     Soft --> Chroma
     MFX --> Chroma
@@ -175,6 +191,7 @@ Beyond Quake's classic console variables, the Apple Silicon port adds:
 
 | Cvar | Default | Description |
 |---|---|---|
+| `host_maxfps` | 120 | Single-player FPS limit. Multiplayer retains the 72 FPS ceiling. |
 | `vid_rtx` | 1 | Toggle path-traced world |
 | `r_svgf` | 0 | 0 off · 1 temporal reprojection · 2 full variance-guided SVGF |
 | `r_frameinterp` | 0 | MetalFX Frame Interpolation encode pass (macOS 15+) |

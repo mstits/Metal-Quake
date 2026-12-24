@@ -30,16 +30,16 @@ flowchart TB
         IAS --> RTKernel[raytraceMain compute kernel]
         EmissiveList --> RTKernel
         Atlas --> RTKernel
-        RTKernel --> RTOutput[RT output texture 640x480]
+        RTKernel --> RTOutput[RT color at configured scale]
         RTOutput --> SVGF[SVGF reproject + variance]
         SVGF --> Denoise[Bilateral atrous OR MPS Gaussian]
-        Denoise --> MetalFX[MetalFX Temporal 640x480 to 1280x960]
+        Denoise --> MetalFX[MetalFX Temporal or Spatial]
     end
 
     Surf --> Composite[Compositor fragment shader]
     MetalFX --> Composite
-    Composite --> FrameInterp[Frame Interpolator optional]
-    FrameInterp --> Drawable[CAMetalDrawable present]
+    Denoise --> FrameInterp[Optional interpolation encode at RT resolution]
+    Composite --> Drawable[CAMetalDrawable present]
 
     subgraph Audio
         SoundMix --> CoreAudio[Core Audio ring buffer]
@@ -288,6 +288,20 @@ Two compute kernels in a single shader library:
 
 The history + moments + variance textures are RT-resolution (640×480 by
 default) private-storage Metal textures allocated at `VID_Init`.
+
+### Temporal inputs and interpolation
+
+The ray tracer converts the previous camera projection to a pixel offset
+from the current pixel. Both MetalFX passes consume that offset directly.
+SVGF adds it to the current pixel coordinate before sampling history.
+Depth stores distance divided by 100000. SSAO converts it back to world
+units before applying its bias and range checks.
+
+With `r_frameinterp 1`, the compute command buffer encodes an additional
+image using the previous and current denoised RT colors, matching depth
+and motion textures and the elapsed frame time. A map change or re-enabling
+the pass resets history. The compositor presents the rendered image with
+the HUD. The intermediate texture is available for profiling only.
 
 ### Bilateral à-trous
 

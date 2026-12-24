@@ -4,6 +4,14 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Ultra rendering and benchmarks
+
+- Added a reproducible 1280×960 Ultra profile with windowed and offscreen modes.
+- Fixed pixel-space motion vectors, interpolation input sizes and history resets.
+- Corrected SSAO depth units and applied chromatic offsets before grading to preserve HUD colors.
+- Added the 1280×960 window option and the active ray-tracing quality to the video menu.
+- Added GPU completion timing, Core Audio underrun checks and a 120 FPS single-player limit.
+
 ### Added
 
 - **ReSTIR temporal + spatial reservoir reuse** — `r_restir` is now true ReSTIR DI, not per-frame RIS. Per-pixel reservoirs persist across frames in ping-pong private device buffers (16 bytes/pixel). Each frame streams 4 fresh emissive candidates, then merges the motion-reprojected reservoir from the previous frame (temporal, `M` clamped to 20) and two neighbor reservoirs from the previous-frame buffer (spatial, `M` clamped to 8), re-evaluating each merged sample's target function at the current shading point. Converges with a single shadow ray per pixel. Reservoirs store the emissive-list slot (not a global triangle index) and reset for one frame on map load, so a stale entry can never index geometry out of bounds.

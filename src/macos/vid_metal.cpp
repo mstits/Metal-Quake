@@ -256,7 +256,7 @@ static cvar_t r_svgf = {(char*)"r_svgf", (char*)"0", 1};
 static cvar_t r_frameinterp = {(char*)"r_frameinterp", (char*)"0", 1};
 static bool   _frameInterpolatorAvailable = false;
 static void*  _pFrameInterpolator = nullptr;
-static MTL::Texture* _pPrevColorTexture    = nullptr; // last frame's final composite
+static MTL::Texture* _pPrevColorTexture    = nullptr; // previous RT color
 static MTL::Texture* _pFrameInterpOutput   = nullptr; // synthesized between-frame
 
 extern "C" void* MQ_FI_Create(void *device, int w, int h, unsigned long pixelFormat);
@@ -264,7 +264,7 @@ extern "C" void  MQ_FI_Release(void *fi);
 extern "C" int   MQ_FI_Encode(void *fi, void *cmdBuf,
                               void *currentColor, void *prevColor,
                               void *motion, void *depth,
-                              void *output, float timeStepInSeconds);
+                              void *output, float timeStepInSeconds, int resetHistory);
 extern "C" int   MQ_FI_IsAvailable(void);
 
 // Window-layer helpers implemented in sys_macos.m.
@@ -889,7 +889,7 @@ static void BuildRTXWorld() {
         bool emissive = (peakLum > 0.7f) || (peakMaxCh > 0.7f && peakChroma > 0.4f);
         if (emissive) _emissiveTriIndices.push_back((uint32_t)ti);
     }
-    Con_Printf("ReSTIR: %zu emissive world tris (skipped %d, max luma %.2f, max chroma %.2f, of %zu)\n",
+    Sys_Printf("ReSTIR: %zu emissive world tris (skipped %d, max luma %.2f, max chroma %.2f, of %zu)\n",
                _emissiveTriIndices.size(), skipped, (double)maxLumSeen, (double)maxChromaSeen,
                _worldTriTexInfos.size());
 
@@ -1516,6 +1516,20 @@ static void BuildPipeline() {
             // 1. Get base color
             float3 color = getPixelColor(uv, indexTex, paletteTex, rtTex);
             
+            // Offset world channels before tone mapping so red and blue receive
+            // the same grading, screen blends and CRT falloff as green.
+            if (fc_chroma && u.chromatic_aberration > 0.5) {
+                float2 radial = uv - 0.5;
+                float2 offset = radial * (0.003 * dot(radial, radial));
+                uint2 pixel = uint2(clamp(uv, 0.0, 0.99999) *
+                                    float2(indexTex.get_width(), indexTex.get_height()));
+                if (indexTex.read(pixel).r == 254) {
+                    constexpr sampler lens(filter::linear, address::clamp_to_edge);
+                    color.r = rtTex.sample(lens, uv + offset).r;
+                    color.b = rtTex.sample(lens, uv - offset).b;
+                }
+            }
+
             // 2. High-Quality Bloom & Adaptive Sharpen
             float3 bloomAccum = float3(0);
             float bloomTotal = 0.0;
@@ -1597,12 +1611,11 @@ static void BuildPipeline() {
             color *= mix(0.65, 1.0, vig);
             
             // 5.5. SSAO — Screen-Space Ambient Occlusion from RT depth
-            if (fc_ssao && u.ssao_enabled > 0.5) {
+            if (fc_ssao && u.ssao_enabled > 0.5 && uiIndex == 254) {
                 constexpr sampler ssaoSamp(filter::linear);
-                float centerDepth = depthTex.sample(ssaoSamp, in.texCoord).r;
-                // RT shader writes raw world-unit distance (up to ~100000);
-                // the old 9000 filter excluded most outdoor geometry from
-                // SSAO entirely.
+                // raytraceMain stores distance / 100000. Restore world units
+                // before applying the bias and range tests.
+                float centerDepth = depthTex.sample(ssaoSamp, in.texCoord).r * 100000.0;
                 if (centerDepth > 0.01 && centerDepth < 90000.0) {
                     float occlusion = 0.0;
                     float radius = 0.015; // screen-space radius
@@ -1622,7 +1635,7 @@ static void BuildPipeline() {
                         float2 rotK = float2(k.x * cosR - k.y * sinR, k.x * sinR + k.y * cosR);
                         float2 sampleUV = in.texCoord + rotK * radius;
                         sampleUV = clamp(sampleUV, 0.001, 0.999);
-                        float sampleDepth = depthTex.sample(ssaoSamp, sampleUV).r;
+                        float sampleDepth = depthTex.sample(ssaoSamp, sampleUV).r * 100000.0;
                         // Range-checked occlusion
                         float rangeCheck = smoothstep(0.0, 1.0, radius * 200.0 / max(abs(centerDepth - sampleDepth), 0.001));
                         occlusion += (sampleDepth < centerDepth - 0.5 ? 1.0 : 0.0) * rangeCheck;
@@ -1659,7 +1672,7 @@ static void BuildPipeline() {
                 
                 // Edge vignette glow (warm CRT border)
                 float crtVig = 1.0 - smoothstep(0.4, 0.52, length(dc));
-                color *= crtVig;
+                color *= mix(0.78, 1.0, crtVig);
                 
                 // Slight bloom on bright pixels for phosphor glow
                 float lum = dot(color, float3(0.2126, 0.7152, 0.0722));
@@ -1701,24 +1714,6 @@ static void BuildPipeline() {
                 }
             }
             
-            // 9b. Global Chromatic Aberration — subtle lens fringing. Runs
-            // before EDR so the aberration is tone-mapped along with the
-            // rest of the color. Strength is gated by user cvar.
-            if (fc_chroma && u.chromatic_aberration > 0.5) {
-                float2 caCenter = in.texCoord - 0.5;
-                float caDist = dot(caCenter, caCenter); // squared — cheap
-                float caAmt = 0.002 * caDist * 4.0;     // 0 at center, up to ~0.008 at corners
-                float2 caDir = caCenter * caAmt;
-                float3 caCol = color;
-                caCol.r = getPixelColor(in.texCoord + caDir, indexTex, paletteTex, rtTex).r;
-                caCol.b = getPixelColor(in.texCoord - caDir, indexTex, paletteTex, rtTex).b;
-                // Re-run the same color grade we applied earlier so R/B
-                // samples don't skip the tonemapper.
-                float caLum = dot(caCol, float3(0.2126, 0.7152, 0.0722));
-                caCol = mix(float3(caLum), caCol, 1.15);
-                color = mix(color, caCol, 0.6);
-            }
-
             // 9c. High-Contrast HUD — accessibility. Boosts saturation and
             // contrast on the bottom HUD band only, leaving the 3D world
             // alone. Combines with Liquid Glass (both can be on at once).
@@ -2545,12 +2540,10 @@ static void BuildPipeline() {
                 if (prevZ > 0.01) {
                     float prevX = dot(toPrev, prevCamRight.xyz) / prevZ;
                     float prevY = dot(toPrev, prevCamUp.xyz) / prevZ;
-                    prevScreen = float2(prevX, -prevY); // Flip Y to match UV convention
+                    prevScreen = float2(prevX, prevY);
                 }
-                // Current screen position
-                float2 curScreen = uv;
-                // Motion = current - previous (in NDC space, scaled to pixels)
-                float2 motion = (curScreen - prevScreen) * 0.5; // Half-res NDC
+                // Both MetalFX passes expect a pixel offset from current to previous.
+                float2 motion = (prevScreen - uv) * float2(0.5, -0.5) * float(outTexture.get_height());
                 motionTexture.write(float4(motion, 0, 0), tid);
             }
         }
@@ -2631,10 +2624,10 @@ static void UpdatePaletteLUT(unsigned char *palette) {
     _pPaletteTexture->replaceRegion(MTL::Region(0, 0, 256, 1), 0, lut, 256 * 4);
 }
 
-static int vid_mode = 0;
-static const char* vid_modes[] = { "640x480", "800x600", "1024x768", "1280x720", "1920x1080" };
-static int vid_mode_ws[] = { 640, 800, 1024, 1280, 1920 };
-static int vid_mode_hs[] = { 480, 600, 768, 720, 1080 };
+static int vid_mode = 4;
+static const char* vid_modes[] = { "640x480", "800x600", "1024x768", "1280x720", "1280x960", "1920x1080" };
+static int vid_mode_ws[] = { 640, 800, 1024, 1280, 1280, 1920 };
+static int vid_mode_hs[] = { 480, 600, 768, 720, 960, 1080 };
 cvar_t vid_rtx = {"vid_rtx", "1"};
 
 extern "C" void Draw_String(int x, int y, char *str);
@@ -2655,7 +2648,7 @@ static void VID_MenuDraw(void) {
     // Labels render at x=72 in 8x8 Quake font; the ON/OFF value column
     // starts at x=180. That caps usable label width at ~13 characters
     // before the two collide. Anything longer gets shortened here.
-    const char* itemLabels[] = { "Resolution:", "Raytracing:", "MetalFX:", "Denoise:",
+    const char* itemLabels[] = { "Window:", "Raytracing:", "MetalFX:", "Denoise:",
                                   "SSAO:", "EDR/HDR:", "Sensitivity:", "Auto-aim:",
                                   "CRT Mode:", "Glass HUD:", "Water FX:",
                                   "Deadzone:", "Chroma AB:", "Apply" };
@@ -2664,7 +2657,8 @@ static void VID_MenuDraw(void) {
         Draw_String(72, itemY[i], (char*)itemLabels[i]);
     }
     Draw_String(180, itemY[0], (char*)vid_modes[vid_mode]);
-    Draw_String(180, itemY[1], (char*)(vid_rtx.value ? "ON" : "OFF"));
+    const char* quality[] = {"Off", "Low", "Medium", "High", "Ultra"};
+    Draw_String(180, itemY[1], (char*)(vid_rtx.value ? quality[std::min(4u, (unsigned)s->rt_quality)] : "OFF"));
     Draw_String(180, itemY[2], (char*)_mfxModeNames[s->metalfx_mode]);
     Draw_String(180, itemY[3], (char*)(s->neural_denoise ? "ON" : "OFF"));
     Draw_String(180, itemY[4], (char*)(s->ssao_enabled ? "ON" : "OFF"));
@@ -2692,8 +2686,8 @@ static void VID_MenuKey(int key) {
     if (key == K_UPARROW) { _vidMenuCursor--; if (_vidMenuCursor < 0) _vidMenuCursor = 13; }
     else if (key == K_DOWNARROW) { _vidMenuCursor++; if (_vidMenuCursor > 13) _vidMenuCursor = 0; }
     if (_vidMenuCursor == 0) {
-        if (key == K_LEFTARROW) { vid_mode--; if (vid_mode < 0) vid_mode = 4; }
-        else if (key == K_RIGHTARROW) { vid_mode++; if (vid_mode > 4) vid_mode = 0; }
+        if (key == K_LEFTARROW) { vid_mode--; if (vid_mode < 0) vid_mode = 5; }
+        else if (key == K_RIGHTARROW) { vid_mode++; if (vid_mode > 5) vid_mode = 0; }
     } else if (_vidMenuCursor == 1) {
         if (key == K_LEFTARROW || key == K_RIGHTARROW || key == K_ENTER) Cvar_SetValue("vid_rtx", vid_rtx.value ? 0 : 1);
     } else if (_vidMenuCursor == 2) {
@@ -2748,6 +2742,8 @@ extern "C" void VID_Init(unsigned char *palette) {
     int w = 1280, h = 960;
     int i; if ((i = COM_CheckParm("-width")) && i + 1 < com_argc) w = atoi(com_argv[i+1]);
     if ((i = COM_CheckParm("-height")) && i + 1 < com_argc) h = atoi(com_argv[i+1]);
+    for (int mode = 0; mode < 6; ++mode)
+        if (vid_mode_ws[mode] == w && vid_mode_hs[mode] == h) vid_mode = mode;
     // Internal software renderer always at 320x240 — MetalFX does the upscale
     vid.width  = 320; vid.height = 240; vid.rowbytes = vid.width;
     vid.buffer = (byte*)malloc(vid.width * vid.height);
@@ -2955,7 +2951,7 @@ kernel void svgfReproject(
     if (gid.x >= current.get_width() || gid.y >= current.get_height()) return;
 
     float2 mv = motion.read(gid).xy;
-    float2 prevUV = float2(gid) - mv * float2(current.get_width(), current.get_height());
+    float2 prevUV = float2(gid) + mv;
     int2 prevPx = int2(round(prevUV));
 
     float4 cur = current.read(gid);
@@ -3072,17 +3068,17 @@ kernel void svgfVariance(
     // Frame Interpolation init is routed through MQ_FrameInterp.m so we
     // don't need MTLFXFrameInterpolator headers in this C++ file. The
     // shim reports availability and — if available — constructs the
-    // actual MTLFXFrameInterpolator bound to our display-size output.
+    // interpolator at the same size as the RT color, motion and depth inputs.
     if (MQ_FI_IsAvailable()) {
         _frameInterpolatorAvailable = true;
-        _pFrameInterpolator = MQ_FI_Create(_pDevice, w, h, (unsigned long)MTL::PixelFormatBGRA8Unorm);
+        _pFrameInterpolator = MQ_FI_Create(_pDevice, rtW, rtH, (unsigned long)MTL::PixelFormatBGRA8Unorm);
         if (_pFrameInterpolator) {
             // Allocate the textures Frame Interpolation needs: a previous-
-            // frame color buffer we blit the last presented drawable into,
+            // frame color buffer we copy the RT image into,
             // and an output texture the interpolator writes the between-
             // frame image to.
-            auto* pFIDesc = MTL::TextureDescriptor::texture2DDescriptor(MTL::PixelFormatBGRA8Unorm, w, h, false);
-            pFIDesc->setUsage(MTL::TextureUsageShaderWrite | MTL::TextureUsageShaderRead);
+            auto* pFIDesc = MTL::TextureDescriptor::texture2DDescriptor(MTL::PixelFormatBGRA8Unorm, rtW, rtH, false);
+            pFIDesc->setUsage(MTL::TextureUsageRenderTarget | MTL::TextureUsageShaderWrite | MTL::TextureUsageShaderRead);
             pFIDesc->setStorageMode(MTL::StorageModePrivate);
             _pPrevColorTexture  = _pDevice->newTexture(pFIDesc);
             _pFrameInterpOutput = _pDevice->newTexture(pFIDesc);
@@ -3161,6 +3157,20 @@ extern "C" void VID_Update(vrect_t *rects) {
                           _pRTDepthTexture && _pRTMotionTexture && mode == MQ_METALFX_TEMPORAL;
     const bool spatial = trace && _pMFXOutputTexture && _pSpatialScaler && mode == MQ_METALFX_SPATIAL;
     static bool wasTemporal = false;
+    static bool hadHistory = false;
+    const bool interpolate = trace && r_frameinterp.value && _pFrameInterpolator &&
+                             _pPrevColorTexture && _pFrameInterpOutput && _pRTMotionTexture && _pRTDepthTexture;
+    const bool resetHistory = !hadHistory || _temporalReset || temporal != wasTemporal;
+    hadHistory = interpolate;
+    static bool loggedFeatures = false;
+    if (trace && benchmark && !loggedFeatures) {
+        auto* s = MQ_GetSettings();
+        Sys_Printf("Active: temporal %d, interpolation %d, ReSTIR %.0f, split %.0f, denoise %d, SSAO %d, EDR %d, CRT %d, glass %d, chroma %d, contrast %d, water %d\n",
+            temporal, interpolate, Cvar_VariableValue((char*)"r_restir"), Cvar_VariableValue((char*)"r_rt_split_blas"),
+            s->neural_denoise, s->ssao_enabled, s->edr_enabled, s->crt_mode, s->liquid_glass_ui,
+            s->chromatic_aberration, s->high_contrast_hud, s->underwater_fx);
+        loggedFeatures = true;
+    }
     if (!trace || temporal != wasTemporal) _temporalReset = true;
     wasTemporal = temporal;
     auto* pCmdCompute = _pCommandQueue->commandBuffer();
@@ -3428,6 +3438,16 @@ extern "C" void VID_Update(vrect_t *rects) {
                     _pSpatialScaler->setOutputTexture(_pMFXOutputTexture);
                     _pSpatialScaler->encodeToCommandBuffer(pCmdCompute);
                 }
+                // Run the experimental encode pass before HUD composition. The
+                // generated texture is not presented or counted as a rendered frame.
+                if (interpolate) {
+                    MQ_FI_Encode(_pFrameInterpolator, pCmdCompute, _pRTOutputTexture,
+                                 _pPrevColorTexture, _pRTMotionTexture, _pRTDepthTexture,
+                                 _pFrameInterpOutput, (float)host_frametime, resetHistory);
+                    auto* blit = pCmdCompute->blitCommandEncoder();
+                    blit->copyFromTexture(_pRTOutputTexture, _pPrevColorTexture);
+                    blit->endEncoding();
+                }
                 _temporalReset = false;
             }
             
@@ -3510,9 +3530,9 @@ extern "C" void VID_Update(vrect_t *rects) {
             postfx.liquid_glass = MQ_GetSettings()->liquid_glass_ui ? 1.0f : 0.0f;
             postfx.resolution[0] = (float)target->width();
             postfx.resolution[1] = (float)target->height();
-            postfx.ssao_enabled = MQ_GetSettings()->ssao_enabled ? 1.0f : 0.0f;
+            postfx.ssao_enabled = trace && MQ_GetSettings()->ssao_enabled ? 1.0f : 0.0f;
             postfx.edr_enabled = MQ_GetSettings()->edr_enabled ? 1.0f : 0.0f;
-            postfx.chromatic_aberration = MQ_GetSettings()->chromatic_aberration ? 1.0f : 0.0f;
+            postfx.chromatic_aberration = trace && MQ_GetSettings()->chromatic_aberration ? 1.0f : 0.0f;
             postfx.high_contrast_hud = MQ_GetSettings()->high_contrast_hud ? 1.0f : 0.0f;
             // Aspect-aware HUD band: width of the HUD strip in UV is inverse
             // to display aspect so it stays pixel-consistent on ultrawide.
@@ -3594,30 +3614,6 @@ extern "C" void VID_Update(vrect_t *rects) {
             
             pEnc->endEncoding(); pRpd->release();
 
-            // Frame Interpolation path: encode the synthesized middle
-            // frame into _pFrameInterpOutput and blit it over the prev-
-            // frame buffer so the NEXT frame's interpolator has valid
-            // history. This is a simplified single-synthesized-frame
-            // pipeline — a 120 Hz display would want two synthesized
-            // frames (at t=1/3 and t=2/3), but doubling at t=0.5 is a
-            // reasonable first cut that still materially smooths motion.
-            if (r_frameinterp.value != 0.0f && _pFrameInterpolator
-                && _pPrevColorTexture && _pFrameInterpOutput
-                && _pRTMotionTexture && _pRTDepthTexture) {
-                int fiRes = MQ_FI_Encode(_pFrameInterpolator, pCmdRender,
-                                         (void*)target,
-                                         (void*)_pPrevColorTexture,
-                                         (void*)_pRTMotionTexture,
-                                         (void*)_pRTDepthTexture,
-                                         (void*)_pFrameInterpOutput,
-                                         0.5f);
-                if (fiRes == 0) {
-                    auto* pBlit = pCmdRender->blitCommandEncoder();
-                    pBlit->copyFromTexture(target, _pPrevColorTexture);
-                    pBlit->endEncoding();
-                }
-            }
-
             if (pDrawable) pCmdRender->presentDrawable(pDrawable);
             pCmdRender->addCompletedHandler([](MTL::CommandBuffer* cmd) {
                 if (cmd->status() == MTL::CommandBufferStatusError) ++gpuErrors;
@@ -3672,6 +3668,8 @@ extern "C" void VID_Shutdown(void) {
         MQ_FI_Release(_pFrameInterpolator);
         _pFrameInterpolator = nullptr;
     }
+    if (_pPrevColorTexture) { _pPrevColorTexture->release(); _pPrevColorTexture = nullptr; }
+    if (_pFrameInterpOutput) { _pFrameInterpOutput->release(); _pFrameInterpOutput = nullptr; }
     if (_pResidencySet) {
         MQ_Residency_Release(_pResidencySet);
         _pResidencySet = nullptr;
