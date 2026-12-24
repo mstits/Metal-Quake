@@ -22,6 +22,7 @@ extern "C" {
 #include <stdlib.h>
 #include <vector>
 #include <atomic>
+#include <mutex>
 #include <algorithm>
 #include <string>
 #include <fstream>
@@ -55,13 +56,40 @@ extern "C" {
     extern unsigned int d_zwidth;
     void D_InitCaches(void *buffer, int size);
     void Sys_RegisterWindow(void *window);
+    CGSize Sys_BenchmarkSize(void);
 }
 
 static dispatch_semaphore_t _frameSemaphore;
 static std::atomic<unsigned> completedFrames{0}, completedRT{0}, gpuErrors{0};
 
 extern "C" unsigned MQ_CompletedFrames(void) { return completedFrames.load(); }
+static std::atomic<bool> collectTimes{false};
+static std::mutex timesLock;
+static std::vector<double> endTimes;
+
+extern "C" void MQ_StartFrameStats(void) {
+    std::lock_guard<std::mutex> lock(timesLock);
+    endTimes.clear();
+    endTimes.reserve(8192);
+    collectTimes = true;
+}
+
 extern "C" void MQ_ReportGPU(void) {
+    collectTimes = false;
+    std::lock_guard<std::mutex> lock(timesLock);
+    if (endTimes.size() >= 2) {
+        std::sort(endTimes.begin(), endTimes.end());
+        std::vector<double> intervals;
+        size_t peak = 0, start = 0;
+        for (size_t i = 1; i < endTimes.size(); ++i) {
+            while (endTimes[i] - endTimes[start] >= 1.0) ++start;
+            peak = std::max(peak, i - start + 1);
+            intervals.push_back(1000 * (endTimes[i] - endTimes[i-1]));
+        }
+        std::sort(intervals.begin(), intervals.end());
+        Sys_Printf("Pacing: peak %zu fps over 1s, median %.2f ms, p99 %.2f ms\n",
+                   peak, intervals[intervals.size()/2], intervals[intervals.size()*99/100]);
+    }
     Sys_Printf("Metal: %u frames completed, %u RT passes, %u GPU errors\n",
                completedFrames.load(), completedRT.load(), gpuErrors.load());
 }
@@ -136,6 +164,7 @@ static MetalFX::SpatialScaler*  _pSpatialScaler;
 static CA::MetalLayer*          _pMetalLayer;
 static int                      _currentFrame = 0;
 static const int                MaxFramesInFlight = 3;
+static MTL::Texture* benchTargets[MaxFramesInFlight] = {};
 static short* _pZBufferMem;
 static byte*  _pSurfCacheMem;
 static MTL::Buffer* _pRTVertexBuffer = nullptr;
@@ -3096,8 +3125,30 @@ extern "C" void VID_Update(vrect_t *rects) {
     if (dispatch_semaphore_wait(_frameSemaphore, dispatch_time(DISPATCH_TIME_NOW, 1000 * NSEC_PER_MSEC)) != 0) { pPool->release(); return; }
     _currentFrame = (_currentFrame + 1) % MaxFramesInFlight;
     auto* pCurrentIdxTex = _pIndexTextures[_currentFrame];
-    auto* pDrawable = (CA::MetalDrawable*)Sys_GetNextDrawable(_pMetalLayer);
-    if (!pDrawable) { dispatch_semaphore_signal(_frameSemaphore); pPool->release(); return; }
+    // Match the actual window's backing dimensions, including Retina scaling.
+    // The offscreen profile skips only drawable acquisition and presentation.
+    static const bool benchmark = COM_CheckParm("-mqbench") != 0;
+    static const bool useTarget = benchmark && COM_CheckParm("-offscreen");
+    auto* pDrawable = useTarget ? nullptr : (CA::MetalDrawable*)Sys_GetNextDrawable(_pMetalLayer);
+    if (!useTarget && !pDrawable) { dispatch_semaphore_signal(_frameSemaphore); pPool->release(); return; }
+    if (useTarget && !benchTargets[_currentFrame]) {
+        CGSize size = Sys_BenchmarkSize();
+        auto* desc = MTL::TextureDescriptor::texture2DDescriptor(
+            MTL::PixelFormatBGRA8Unorm, size.width, size.height, false);
+        desc->setStorageMode(MTL::StorageModePrivate);
+        desc->setUsage(MTL::TextureUsageRenderTarget);
+        benchTargets[_currentFrame] = _pDevice->newTexture(desc);
+        if (!benchTargets[_currentFrame]) Sys_Error((char*)"Offscreen allocation failed");
+    }
+    auto* target = useTarget ? benchTargets[_currentFrame] : pDrawable->texture();
+    static bool reported = false;
+    if (benchmark && !reported && cls.signon == SIGNONS) {
+        Sys_Printf("Target: %s %lux%lu, host_maxfps %.0f, VSync %.0f\n",
+                   useTarget ? "offscreen" : "window", (unsigned long)target->width(),
+                   (unsigned long)target->height(), Cvar_VariableValue((char*)"host_maxfps"),
+                   Cvar_VariableValue((char*)"vid_vsync"));
+        reported = true;
+    }
     
     // Keep CPU writes to shared argument data separate for each in-flight frame.
     if (vid_rtx.value || MQ_GetSettings()->mesh_shaders) BuildRTXWorld();
@@ -3399,7 +3450,7 @@ extern "C" void VID_Update(vrect_t *rects) {
                 sel_registerName("encodeWaitForEvent:value:"), (id)_glitchSyncEvent, _glitchSyncValue);
                 
             auto* pRpd = MTL::RenderPassDescriptor::alloc()->init();
-            pRpd->colorAttachments()->object(0)->setTexture(pDrawable->texture()); pRpd->colorAttachments()->object(0)->setLoadAction(MTL::LoadActionDontCare); pRpd->colorAttachments()->object(0)->setStoreAction(MTL::StoreActionStore);
+            pRpd->colorAttachments()->object(0)->setTexture(target); pRpd->colorAttachments()->object(0)->setLoadAction(MTL::LoadActionDontCare); pRpd->colorAttachments()->object(0)->setStoreAction(MTL::StoreActionStore);
             
             auto* pEnc = pCmdRender->renderCommandEncoder(pRpd);
             // Select the PostFX pipeline specialized for the currently-enabled
@@ -3457,8 +3508,8 @@ extern "C" void VID_Update(vrect_t *rects) {
             postfx.underwater = (MQ_GetSettings()->underwater_fx && r_viewleaf && r_viewleaf->contents <= CONTENTS_WATER) ? 1.0f : 0.0f;
             postfx.crt_mode = MQ_GetSettings()->crt_mode ? 1.0f : 0.0f;
             postfx.liquid_glass = MQ_GetSettings()->liquid_glass_ui ? 1.0f : 0.0f;
-            postfx.resolution[0] = (float)pDrawable->texture()->width();
-            postfx.resolution[1] = (float)pDrawable->texture()->height();
+            postfx.resolution[0] = (float)target->width();
+            postfx.resolution[1] = (float)target->height();
             postfx.ssao_enabled = MQ_GetSettings()->ssao_enabled ? 1.0f : 0.0f;
             postfx.edr_enabled = MQ_GetSettings()->edr_enabled ? 1.0f : 0.0f;
             postfx.chromatic_aberration = MQ_GetSettings()->chromatic_aberration ? 1.0f : 0.0f;
@@ -3554,7 +3605,7 @@ extern "C" void VID_Update(vrect_t *rects) {
                 && _pPrevColorTexture && _pFrameInterpOutput
                 && _pRTMotionTexture && _pRTDepthTexture) {
                 int fiRes = MQ_FI_Encode(_pFrameInterpolator, pCmdRender,
-                                         (void*)pDrawable->texture(),
+                                         (void*)target,
                                          (void*)_pPrevColorTexture,
                                          (void*)_pRTMotionTexture,
                                          (void*)_pRTDepthTexture,
@@ -3562,15 +3613,22 @@ extern "C" void VID_Update(vrect_t *rects) {
                                          0.5f);
                 if (fiRes == 0) {
                     auto* pBlit = pCmdRender->blitCommandEncoder();
-                    pBlit->copyFromTexture(pDrawable->texture(), _pPrevColorTexture);
+                    pBlit->copyFromTexture(target, _pPrevColorTexture);
                     pBlit->endEncoding();
                 }
             }
 
-            pCmdRender->presentDrawable(pDrawable);
+            if (pDrawable) pCmdRender->presentDrawable(pDrawable);
             pCmdRender->addCompletedHandler([](MTL::CommandBuffer* cmd) {
                 if (cmd->status() == MTL::CommandBufferStatusError) ++gpuErrors;
-                else ++completedFrames;
+                else {
+                    if (collectTimes.load(std::memory_order_relaxed)) {
+                        std::lock_guard<std::mutex> lock(timesLock);
+                        if (collectTimes && cmd->GPUEndTime() > 0)
+                            endTimes.push_back(cmd->GPUEndTime());
+                    }
+                    ++completedFrames;
+                }
                 dispatch_semaphore_signal(_frameSemaphore);
             });
             pCmdRender->commit();
@@ -3586,6 +3644,7 @@ extern "C" void VID_SetPalette(unsigned char *palette) { UpdatePaletteLUT(palett
 extern "C" void VID_ShiftPalette(unsigned char *palette) { VID_SetPalette(palette); }
 extern "C" void VID_HandlePause(qboolean pause) {}
 extern "C" void VID_Shutdown(void) {
+    for (auto& tex : benchTargets) if (tex) { tex->release(); tex = nullptr; }
     // Release module-owned Metal handles that don't participate in the
     // per-frame churn. The per-frame buffers (vertex/index/TriTexInfo/
     // dynLight/BLAS) are managed in BuildRTXWorld's build path and its

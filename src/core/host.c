@@ -510,13 +510,15 @@ qboolean Host_FilterTime (float time)
 {
 	realtime += time;
 
+	// Only isolated demo playback may bypass pacing entirely.
+	double limit = host_maxfps.value;
+	qboolean uncapped = limit == 0 && cls.demoplayback && COM_CheckParm("-mqbench");
+	if (!(limit >= 10 && limit <= 1000)) limit = 120;
 	// Preserve the original packet rate for multiplayer and dedicated servers.
-    double limit = host_maxfps.value;
-    if (!(limit >= 10 && limit <= 1000)) limit = 120;
-    if (!cls.demoplayback && (svs.maxclients > 1 || cls.state == ca_dedicated ||
-        (cls.state == ca_connected && !sv.active)) && limit > 72)
-        limit = 72;
-    if (!cls.timedemo && realtime - oldrealtime < 1.0 / limit)
+	if (!cls.demoplayback && (svs.maxclients > 1 || cls.state == ca_dedicated ||
+	    (cls.state == ca_connected && !sv.active)) && limit > 72)
+		limit = 72;
+	if (!cls.timedemo && !uncapped && realtime - oldrealtime < 1.0 / limit)
 		return false;		// framerate is too high
 
 	host_frametime = realtime - oldrealtime;
@@ -528,7 +530,8 @@ qboolean Host_FilterTime (float time)
 	{	// don't allow really long or short frames
 		if (host_frametime > 0.1)
 			host_frametime = 0.1;
-		if (host_frametime < 0.001)
+		// Keep the demo clock accurate above 1000 fps in offscreen tests.
+		if (!uncapped && host_frametime < 0.001)
 			host_frametime = 0.001;
 	}
 	

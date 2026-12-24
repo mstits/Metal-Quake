@@ -15,6 +15,8 @@
 static QuakeAppDelegate *appDelegate;
 NSWindow *gameWindow = nil;
 static MTKView *g_mtkView = nil;
+static CGSize benchSize;
+CGSize Sys_BenchmarkSize(void) { return benchSize; }
 qboolean isDedicated = false;
 float mouse_x, mouse_y;
 
@@ -136,9 +138,14 @@ void* Sys_CreateWindow(int width, int height, void* pDevice) {
   [container addSubview:g_mtkView];
   [window setContentView:container];
   [window setAcceptsMouseMovedEvents:YES];
-  if (COM_CheckParm("-mqbench")) [window orderFront:nil];
-  else [window makeKeyAndOrderFront:nil];
   [window center];
+  if (!COM_CheckParm("-mqbench")) [window makeKeyAndOrderFront:nil];
+  else if (!COM_CheckParm("-offscreen")) [window orderFront:nil];
+  else {
+      // A hidden MTKView can have a zero-sized drawable until its first presentation.
+      CGFloat scale = MAX(1, NSScreen.mainScreen.backingScaleFactor);
+      benchSize = CGSizeMake(width * scale, height * scale);
+  }
   
   Sys_RegisterWindow(window);
   
@@ -344,7 +351,9 @@ int main(int argc, char **argv) {
     NSApplication *app = [NSApplication sharedApplication];
     appDelegate = [[QuakeAppDelegate alloc] init];
     [app setDelegate:appDelegate];
-    [app setActivationPolicy:NSApplicationActivationPolicyRegular];
+    NSArray *args = NSProcessInfo.processInfo.arguments;
+    BOOL offscreen = [args containsObject:@"-mqbench"] && [args containsObject:@"-offscreen"];
+    [app setActivationPolicy:offscreen ? NSApplicationActivationPolicyProhibited : NSApplicationActivationPolicyRegular];
     [app finishLaunching];
 
     quakeparms_t parms;
@@ -402,7 +411,7 @@ int main(int argc, char **argv) {
     // this runs after MQ_LoadSettings so SwiftUI @AppStorage takes precedence
     // when both exist (matches user expectation: the launcher is the UI).
     extern void MQBridge_SyncSettings(void);
-    MQBridge_SyncSettings();
+    if (!COM_CheckParm("-mqbench")) MQBridge_SyncSettings();
 
     // Apply loaded settings to live cvars.
     extern void MQ_ApplySettings(void);
@@ -420,14 +429,15 @@ int main(int argc, char **argv) {
     appDelegate.shouldKeepRunning = YES;
 
     const double deadline = oldtime + 25;
-    double benchStart = 0;
+    double benchStart = 0, warmup = 0;
+    extern void MQ_StartFrameStats(void);
     extern unsigned MQ_CompletedFrames(void);
     extern void MQ_AudioStats(void);
     extern void MQ_ReportGPU(void);
     unsigned firstFrame = 0;
     while (appDelegate.shouldKeepRunning) {
       @autoreleasepool {
-        if (gameWindow && ![gameWindow isVisible]) {
+        if (!offscreen && gameWindow && ![gameWindow isVisible]) {
           appDelegate.shouldKeepRunning = NO;
           break;
         }
@@ -636,7 +646,10 @@ int main(int argc, char **argv) {
         Host_Frame(time);
         if (benchmark && newtime > deadline) Sys_Error("demo1 benchmark timed out");
         if (benchmark && cls.demoplayback && cls.signon == SIGNONS) {
+            if (!warmup) warmup = newtime;
+            if (newtime - warmup < 1.0) continue;
             if (!benchStart) {
+                MQ_StartFrameStats();
                 MQ_AudioStats();
                 benchStart = newtime;
                 firstFrame = MQ_CompletedFrames();
@@ -672,6 +685,10 @@ int main(int argc, char **argv) {
               title = [NSString stringWithFormat:@"Quake (Metal) — %.0f fps", fps];
             }
             [gameWindow setTitle:title];
+            if (!benchmark && COM_CheckParm("-mqstats") && cls.signon == SIGNONS) {
+                Sys_Printf("%s\n", title.UTF8String);
+                MQ_ReportGPU();
+            }
           }
         }
       }

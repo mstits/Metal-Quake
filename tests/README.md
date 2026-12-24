@@ -34,8 +34,22 @@ MTL_DEBUG_LAYER=1 ./tests/benchmark.sh --stress
 | ultra120 | 120 | Ultra | Temporal | 2 |
 | stress240 | 240 | Ultra with ReSTIR and split BLAS | Temporal | 2 |
 
-Each profile measures eight seconds of completed Metal frames after demo
-sign-on. The script checks for completed RT passes, GPU command errors,
+For uncapped windowed runs, use `./tests/benchmark.sh --max`. It compares
+medium and ultra at several internal resolutions, then low RT and classic
+software rendering. Use `--fast` for just the last two. The `--tune` suite
+compares 120 FPS profiles with different resolutions and VSync settings.
+
+Place `--offscreen` before a suite name to skip window presentation, for
+example `./tests/benchmark.sh --offscreen --fast`. This still plays sound.
+Offscreen throughput measures rendering capacity independently of display
+refresh. Only benchmark demo playback accepts `host_maxfps 0` as uncapped.
+
+Each profile warms up for one second after sign-on and measures eight
+seconds of completed Metal frames. Peak FPS counts completions in the
+busiest rolling second. Median and p99 are intervals between GPU completion
+timestamps. The internal RT size and final backing texture size are logged
+separately. Run with `-mqstats` for periodic in-game FPS and GPU counters.
+The script checks for completed RT passes, GPU command errors,
 nonzero Core Audio samples and missing audio frames. It cannot verify
 speaker audibility, physical display refresh or visual correctness.
 Validation adds overhead, so compare performance with validation disabled.
