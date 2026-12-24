@@ -29,6 +29,7 @@ public:
     ~CircleBuffer() { if (buffer) free(buffer); }
 
     void Init(uint32_t totalFrames) {
+        free(buffer);
         sizeFrames = totalFrames;
         // Stereo 16-bit
         buffer = (int16_t*)malloc(sizeFrames * 2 * sizeof(int16_t));
@@ -76,6 +77,18 @@ public:
             currentTail = (currentTail + 1) % sizeFrames;
         }
         tail.store(currentTail, std::memory_order_release);
+    }
+
+    // Equal start and end positions can mean a full DMA period. Use the
+    // absolute frame count so a full first mix cannot stall the play cursor.
+    void SubmitDMA(const int16_t* src, int capacity, int previous, int painted) {
+        if (painted < previous) previous = 0; // mixer time rebased
+        int count = std::min(painted - previous, capacity);
+        if (count <= 0) return;
+        int start = (painted - count) % capacity;
+        int first = std::min(count, capacity - start);
+        Write(src + 2 * start, first);
+        if (count > first) Write(src, count - first);
     }
 
     uint32_t GetHead() const { return head.load(std::memory_order_relaxed); }

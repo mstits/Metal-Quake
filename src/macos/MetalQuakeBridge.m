@@ -59,15 +59,19 @@ const char* MQBridge_GetCurrentMap(void) {
 }
 
 float MQBridge_GetFPS(void) {
-    // Cache the last valid FPS reading so the launcher doesn't flash 0
-    // between frames (host_frametime is zero on the first frame and for
-    // any tick where Host_Frame early-exited).
-    extern double host_frametime;
-    static float lastFPS = 60.0f;
-    if (host_frametime > 0.0) {
-        lastFPS = (float)(1.0 / host_frametime);
+    // Average completed Metal frames over the title update interval.
+    extern unsigned MQ_CompletedFrames(void);
+    static unsigned previous;
+    static double lastTime;
+    static float fps;
+    double now = Sys_FloatTime();
+    if (now - lastTime >= 0.5) {
+        unsigned count = MQ_CompletedFrames();
+        fps = (count - previous) / (now - lastTime);
+        previous = count;
+        lastTime = now;
     }
-    return lastFPS;
+    return fps;
 }
 
 void MQBridge_SaveSettingsToDisk(void) {

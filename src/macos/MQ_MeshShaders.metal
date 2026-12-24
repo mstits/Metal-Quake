@@ -83,7 +83,7 @@ struct ObjectPayload {
 
 #if __METAL_VERSION__ >= 310
 
-[[object, max_threadgroups_per_meshgrid(64)]]
+[[object]]
 void bspObjectShader(
     object_data ObjectPayload& payload [[payload]],
     uint threadIndex [[thread_index_in_threadgroup]],

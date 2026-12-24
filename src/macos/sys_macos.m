@@ -136,7 +136,8 @@ void* Sys_CreateWindow(int width, int height, void* pDevice) {
   [container addSubview:g_mtkView];
   [window setContentView:container];
   [window setAcceptsMouseMovedEvents:YES];
-  [window makeKeyAndOrderFront:nil];
+  if (COM_CheckParm("-mqbench")) [window orderFront:nil];
+  else [window makeKeyAndOrderFront:nil];
   [window center];
   
   Sys_RegisterWindow(window);
@@ -359,6 +360,14 @@ int main(int argc, char **argv) {
       }
     }
 
+    // Finder launches the development bundle outside the project directory.
+    NSFileManager *files = [NSFileManager defaultManager];
+    if (!strcmp(parms.basedir, ".") && ![files fileExistsAtPath:@"id1/pak0.pak"]) {
+        NSString *root = NSBundle.mainBundle.bundlePath.stringByDeletingLastPathComponent.stringByDeletingLastPathComponent;
+        if ([files fileExistsAtPath:[root stringByAppendingPathComponent:@"id1/pak0.pak"]])
+            [files changeCurrentDirectoryPath:root];
+    }
+
     parms.memsize = 256 * 1024 * 1024;  // 256MB — Apple Silicon unified memory
     parms.membase = malloc(parms.memsize);
 
@@ -402,12 +411,20 @@ int main(int argc, char **argv) {
     // Enable mouse look by default and hide cursor
     extern void Cbuf_AddText(char *text);
     Cbuf_AddText("+mlook\n");
-    CGDisplayHideCursor(kCGDirectMainDisplay);
+    BOOL benchmark = COM_CheckParm("-mqbench") != 0;
+    if (benchmark) Cbuf_AddText("playdemo demo1\n");
+    if (!benchmark) CGDisplayHideCursor(kCGDirectMainDisplay);
     CGAssociateMouseAndMouseCursorPosition(true);
 
     double oldtime = Sys_FloatTime();
     appDelegate.shouldKeepRunning = YES;
 
+    const double deadline = oldtime + 25;
+    double benchStart = 0;
+    extern unsigned MQ_CompletedFrames(void);
+    extern void MQ_AudioStats(void);
+    extern void MQ_ReportGPU(void);
+    unsigned firstFrame = 0;
     while (appDelegate.shouldKeepRunning) {
       @autoreleasepool {
         if (gameWindow && ![gameWindow isVisible]) {
@@ -431,6 +448,10 @@ int main(int argc, char **argv) {
                                         inMode:NSDefaultRunLoopMode
                                        dequeue:YES];
             if (!event) break;
+            if (benchmark && event.type != NSEventTypeApplicationDefined) {
+                [app sendEvent:event];
+                continue;
+            }
           switch ([event type]) {
             case NSEventTypeKeyDown: {
               int k = MapKey([event keyCode]);
@@ -583,7 +604,7 @@ int main(int argc, char **argv) {
           static keydest_t _lastKeyDest = (keydest_t)-1;
           static BOOL _mouseGrabbed = NO;
           
-          BOOL shouldGrab = (key_dest == key_game)
+          BOOL shouldGrab = !benchmark && (key_dest == key_game)
                          && gameWindow
                          && [gameWindow isKeyWindow]
                          && [NSApp isActive];
@@ -613,6 +634,22 @@ int main(int argc, char **argv) {
         }
 
         Host_Frame(time);
+        if (benchmark && newtime > deadline) Sys_Error("demo1 benchmark timed out");
+        if (benchmark && cls.demoplayback && cls.signon == SIGNONS) {
+            if (!benchStart) {
+                MQ_AudioStats();
+                benchStart = newtime;
+                firstFrame = MQ_CompletedFrames();
+            } else if (newtime - benchStart >= 8.0) {
+                MQ_AudioStats();
+                MQ_ReportGPU();
+                Sys_Printf("Benchmark demo1: %.1f fps, RT %.0f, quality %d, MetalFX %d, SVGF %.0f, volume %.2f\n",
+                    (MQ_CompletedFrames() - firstFrame) / (newtime - benchStart),
+                    Cvar_VariableValue("vid_rtx"), MQ_GetSettings()->rt_quality, MQ_GetSettings()->metalfx_mode,
+                    Cvar_VariableValue("r_svgf"), Cvar_VariableValue("volume"));
+                break;
+            }
+        }
 
         // Refresh window title at most twice a second with current map +
         // smoothed FPS. Skips during menu/launcher states so the title
@@ -640,14 +677,14 @@ int main(int argc, char **argv) {
       }
     }
 
-    CGDisplayShowCursor(kCGDirectMainDisplay);
+    if (!benchmark) CGDisplayShowCursor(kCGDirectMainDisplay);
 
     // Persist current settings before Host_Shutdown — Host_Shutdown will
     // tear down the filesystem and zone allocator, making further I/O
     // unsafe. The launcher's @AppStorage is written by the SwiftUI side;
     // this ensures the engine-authoritative cvars also round-trip to disk.
     extern void MQ_SaveSettings(const char* path);
-    MQ_SaveSettings("id1/metal_quake.cfg");
+    if (!benchmark) MQ_SaveSettings("id1/metal_quake.cfg");
 
     Host_Shutdown();
   }

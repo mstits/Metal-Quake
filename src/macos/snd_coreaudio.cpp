@@ -18,6 +18,8 @@ extern "C" {
 #include "circlebuffer.hpp"
 
 static AudioUnit outputUnit;
+static bool outputStarted;
+static int lastPainted;
 
 // ---------------------------------------------------------------------------
 // Thread-safe Circular Buffer Bridge
@@ -26,6 +28,12 @@ static AudioUnit outputUnit;
 // exercise the lock-free hand-off without linking Core Audio.
 // ---------------------------------------------------------------------------
 static CircleBuffer g_audioBuffer;
+static std::atomic<uint64_t> audibleFrames{0}, silentUnderruns{0};
+
+extern "C" void MQ_AudioStats(void) {
+    Sys_Printf("CoreAudio: %d Hz, %llu frames consumed, %llu nonzero, %llu missing\n",
+               sn.speed, g_audioBuffer.GetFramesConsumed(), audibleFrames.load(), silentUnderruns.load());
+}
 
 // ---------------------------------------------------------------------------
 // Core Audio Pull Callback
@@ -43,7 +51,12 @@ static OSStatus CoreAudio_Callback(void *inRefCon,
 
     uint32_t read = g_audioBuffer.Read(left, right, inNumberFrames);
     
+    uint32_t audible = 0;
+    for (uint32_t i = 0; i < read; ++i)
+        audible += left[i] != 0 || right[i] != 0;
+    audibleFrames.fetch_add(audible, std::memory_order_relaxed);
     if (read < inNumberFrames) {
+        silentUnderruns.fetch_add(inNumberFrames - read, std::memory_order_relaxed);
         for (uint32_t i = read; i < inNumberFrames; i++) {
             left[i] = 0.0f;
             right[i] = 0.0f;
@@ -86,7 +99,13 @@ extern "C" qboolean SNDDMA_Init(void) {
             }
         }
     }
-    sn.speed      = (int)nativeRate;
+    // Let Core Audio convert high-rate interfaces instead of expanding
+    // every cached Quake effect to 96/192 kHz.
+    sn.speed      = (int)std::min(nativeRate, 48000.0);
+    lastPainted = 0;
+    outputStarted = false;
+    audibleFrames.store(0);
+    silentUnderruns.store(0);
     sn.channels   = 2;
     sn.samplebits = 16;
     
@@ -107,7 +126,8 @@ extern "C" qboolean SNDDMA_Init(void) {
     desc.componentFlagsMask    = 0;
 
     AudioComponent comp = AudioComponentFindNext(NULL, &desc);
-    if (AudioComponentInstanceNew(comp, &outputUnit) != noErr) {
+    if (!comp || AudioComponentInstanceNew(comp, &outputUnit) != noErr) {
+        SNDDMA_Shutdown();
         Con_Printf("SNDDMA_Init: Failed to create AudioUnit.\n");
         return 0;
     }
@@ -123,25 +143,22 @@ extern "C" qboolean SNDDMA_Init(void) {
     format.mBytesPerPacket   = 4;
     format.mBytesPerFrame    = 4;
 
-    AudioUnitSetProperty(outputUnit, kAudioUnitProperty_StreamFormat,
+    OSStatus status = AudioUnitSetProperty(outputUnit, kAudioUnitProperty_StreamFormat,
                          kAudioUnitScope_Input, 0, &format, sizeof(format));
 
     AURenderCallbackStruct callback;
     callback.inputProc       = CoreAudio_Callback;
     callback.inputProcRefCon = NULL;
-    AudioUnitSetProperty(outputUnit, kAudioUnitProperty_SetRenderCallback,
+    if (!status) status = AudioUnitSetProperty(outputUnit, kAudioUnitProperty_SetRenderCallback,
                          kAudioUnitScope_Input, 0, &callback, sizeof(callback));
 
-    if (AudioUnitInitialize(outputUnit) != noErr) {
-        Con_Printf("SNDDMA_Init: Failed to initialize AudioUnit.\n");
+    if (!status) status = AudioUnitInitialize(outputUnit);
+    if (status) {
+        Con_Printf("Core Audio setup failed (%d)\n", (int)status);
+        SNDDMA_Shutdown();
         return 0;
     }
-
-    if (AudioOutputUnitStart(outputUnit) != noErr) {
-        Con_Printf("SNDDMA_Init: Failed to start AudioUnit.\n");
-        return 0;
-    }
-
+    // Start only after the first mix, so loading does not drain an empty queue.
     return 1;
 }
 
@@ -172,27 +189,17 @@ extern "C" void SNDDMA_Shutdown(void) {
 }
 
 extern "C" void SNDDMA_Submit(void) {
-    static int last_paintedtime = 0;
-    extern int paintedtime; // sample pairs
-    
-    int new_frames = paintedtime - last_paintedtime;
-    if (new_frames <= 0) return;
-    
-    // sn.samples is mono samples, so sn.samples/2 is frames
-    int dma_frames = sn.samples / 2;
-    if (new_frames > dma_frames) new_frames = dma_frames;
-
-    int16_t *dma_buffer = (int16_t *)sn.buffer;
-    
-    int start_frame = last_paintedtime % dma_frames;
-    int end_frame = paintedtime % dma_frames;
-    
-    if (end_frame >= start_frame) {
-        g_audioBuffer.Write(dma_buffer + start_frame * 2, end_frame - start_frame);
-    } else {
-        g_audioBuffer.Write(dma_buffer + start_frame * 2, dma_frames - start_frame);
-        g_audioBuffer.Write(dma_buffer, end_frame);
+    extern int paintedtime;
+    if (paintedtime == lastPainted || !outputUnit) return;
+    g_audioBuffer.SubmitDMA((const int16_t *)sn.buffer, sn.samples / 2, lastPainted, paintedtime);
+    lastPainted = paintedtime;
+    if (!outputStarted) {
+        OSStatus status = AudioOutputUnitStart(outputUnit);
+        if (status) {
+            Con_Printf("Core Audio start failed (%d)\n", (int)status);
+            S_Shutdown();
+            return;
+        }
+        outputStarted = true;
     }
-    
-    last_paintedtime = paintedtime;
 }

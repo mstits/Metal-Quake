@@ -21,6 +21,8 @@ extern "C" {
 #include <objc/message.h>
 #include <stdlib.h>
 #include <vector>
+#include <atomic>
+#include <algorithm>
 #include <string>
 #include <fstream>
 #include <unordered_map>
@@ -56,6 +58,13 @@ extern "C" {
 }
 
 static dispatch_semaphore_t _frameSemaphore;
+static std::atomic<unsigned> completedFrames{0}, completedRT{0}, gpuErrors{0};
+
+extern "C" unsigned MQ_CompletedFrames(void) { return completedFrames.load(); }
+extern "C" void MQ_ReportGPU(void) {
+    Sys_Printf("Metal: %u frames completed, %u RT passes, %u GPU errors\n",
+               completedFrames.load(), completedRT.load(), gpuErrors.load());
+}
 
 namespace MetalFX {
     class SpatialScaler : public NS::Object {
@@ -145,7 +154,7 @@ static uint32_t _rtIndexCount = 0;
 //
 // When r_rt_split_blas is on, the IAS becomes 2-instance (world BLAS +
 // entity BLAS) and the offsets buffer carries [0, worldTriCount].
-static MTL::Buffer*                _pInstanceOffsetsBuffer = nullptr;
+static MTL::Buffer*                _instanceOffsets[MaxFramesInFlight] = {};
 static MTL::Buffer*                _pInstanceDescBuffer    = nullptr;
 // Split-path extras — only populated when r_rt_split_blas is on.
 static MTL::AccelerationStructure* _pWorldBLAS        = nullptr; // cached per-map
@@ -180,7 +189,7 @@ static const size_t                kReservoirStride      = 16; // bytes per pixe
 // the function so we keep it for the process lifetime.
 static MTL::Function*              _pRTFunction           = nullptr;
 static MTL::ArgumentEncoder*       _pRTArgEncoder         = nullptr;
-static MTL::Buffer*                _pRTArgBuffer          = nullptr;
+static MTL::Buffer*                _rtArguments[MaxFramesInFlight] = {};
 
 static MTL::ComputePipelineState* _pRTComputeState = nullptr;
 static MTL::Texture* _pRTOutputTexture = nullptr;
@@ -349,6 +358,7 @@ static void BuildRTXWorld() {
         _lastNumSurfaces = cl.worldmodel->numsurfaces;
         strncpy(_lastMapName, cl.worldmodel->name, sizeof(_lastMapName) - 1);
         _lastMapName[sizeof(_lastMapName) - 1] = '\0';
+        _temporalReset = true;
         _worldGeomBuilt = false;
         _worldAtlasEntries.clear();
         _worldTexPtrs.clear();
@@ -1154,8 +1164,9 @@ static void BuildRTXWorld() {
     if (!canRefit) {
         _pRTBLAS = _pDevice->newAccelerationStructure(sizes.accelerationStructureSize);
     }
+    // Metal can report zero required scratch bytes but rejects zero-length buffers.
     auto* scratchBuffer = _pDevice->newBuffer(
-        canRefit ? sizes.refitScratchBufferSize : sizes.buildScratchBufferSize,
+        std::max<size_t>(256, canRefit ? sizes.refitScratchBufferSize : sizes.buildScratchBufferSize),
         MTL::ResourceStorageModePrivate);
 
     // Async BLAS build / refit on a dedicated command buffer with GPU
@@ -1213,6 +1224,7 @@ static void BuildRTXWorld() {
     if (_pRTInstancedAS) { _pRTInstancedAS->release(); _pRTInstancedAS = nullptr; }
     if (_pInstanceDescBuffer) { _pInstanceDescBuffer->release(); _pInstanceDescBuffer = nullptr; }
 
+    auto*& _pInstanceOffsetsBuffer = _instanceOffsets[_currentFrame];
     if (!_pInstanceOffsetsBuffer) {
         _pInstanceOffsetsBuffer = _pDevice->newBuffer(sizeof(uint32_t) * 2, MTL::ResourceStorageModeShared);
     }
@@ -1249,7 +1261,7 @@ static void BuildRTXWorld() {
 
         MTL::AccelerationStructureSizes iasSizes = _pDevice->accelerationStructureSizes(iasDesc);
         _pRTInstancedAS = _pDevice->newAccelerationStructure(iasSizes.accelerationStructureSize);
-        auto* iasScratch = _pDevice->newBuffer(iasSizes.buildScratchBufferSize, MTL::ResourceStorageModePrivate);
+        auto* iasScratch = _pDevice->newBuffer(std::max<size_t>(256, iasSizes.buildScratchBufferSize), MTL::ResourceStorageModePrivate);
 
         auto* iasCmdBuf = _pCommandQueue->commandBuffer();
         iasCmdBuf->setLabel(NS::String::string("IAS Build", NS::UTF8StringEncoding));
@@ -1257,7 +1269,7 @@ static void BuildRTXWorld() {
         iasEnc->buildAccelerationStructure(_pRTInstancedAS, iasDesc, iasScratch, 0);
         iasEnc->endEncoding();
         iasCmdBuf->commit();
-        iasCmdBuf->waitUntilCompleted();
+        // The subsequent dispatch uses the same ordered queue and tracked resources.
 
         iasScratch->release();
         iasDesc->release();
@@ -1283,7 +1295,7 @@ static void BuildRTXWorld() {
             wDesc->setGeometryDescriptors(NS::Array::array((NS::Object*)wGeom));
             MTL::AccelerationStructureSizes wSizes = _pDevice->accelerationStructureSizes(wDesc);
             _pWorldBLAS = _pDevice->newAccelerationStructure(wSizes.accelerationStructureSize);
-            auto* wScratch = _pDevice->newBuffer(wSizes.buildScratchBufferSize, MTL::ResourceStorageModePrivate);
+            auto* wScratch = _pDevice->newBuffer(std::max<size_t>(256, wSizes.buildScratchBufferSize), MTL::ResourceStorageModePrivate);
 
             auto* wCmd = _pCommandQueue->commandBuffer();
             wCmd->setLabel(NS::String::string("World BLAS Build (split)", NS::UTF8StringEncoding));
@@ -1291,7 +1303,6 @@ static void BuildRTXWorld() {
             wEnc->buildAccelerationStructure(_pWorldBLAS, wDesc, wScratch, 0);
             wEnc->endEncoding();
             wCmd->commit();
-            wCmd->waitUntilCompleted();
             wScratch->release(); wDesc->release(); wGeom->release();
             _worldTriCount = worldTris;
         }
@@ -1323,7 +1334,7 @@ static void BuildRTXWorld() {
             eDesc->setGeometryDescriptors(NS::Array::array((NS::Object*)eGeom));
             MTL::AccelerationStructureSizes eSizes = _pDevice->accelerationStructureSizes(eDesc);
             _pEntityBLAS = _pDevice->newAccelerationStructure(eSizes.accelerationStructureSize);
-            auto* eScratch = _pDevice->newBuffer(eSizes.buildScratchBufferSize, MTL::ResourceStorageModePrivate);
+            auto* eScratch = _pDevice->newBuffer(std::max<size_t>(256, eSizes.buildScratchBufferSize), MTL::ResourceStorageModePrivate);
 
             auto* eCmd = _pCommandQueue->commandBuffer();
             eCmd->setLabel(NS::String::string("Entity BLAS Build (split)", NS::UTF8StringEncoding));
@@ -1331,7 +1342,6 @@ static void BuildRTXWorld() {
             eEnc->buildAccelerationStructure(_pEntityBLAS, eDesc, eScratch, 0);
             eEnc->endEncoding();
             eCmd->commit();
-            eCmd->waitUntilCompleted();
             eScratch->release(); eDesc->release(); eGeom->release();
         }
 
@@ -1750,8 +1760,10 @@ static void BuildPipeline() {
     pArchiveDesc->setUrl(archiveUrl);
     _pShaderArchive = _pDevice->newBinaryArchive(pArchiveDesc, &pArchiveError);
     if (!_pShaderArchive) {
-        _pShaderArchive = _pDevice->newBinaryArchive(nullptr, &pArchiveError);
+        pArchiveDesc->setUrl(nullptr);
+        _pShaderArchive = _pDevice->newBinaryArchive(pArchiveDesc, &pArchiveError);
     }
+    pArchiveDesc->release();
     MTL::BinaryArchive* pArchive = _pShaderArchive;
     
     if (pArchive) {
@@ -2523,10 +2535,12 @@ static void BuildPipeline() {
         _pRTFunction = pRTFn;
         _pRTArgEncoder = pRTFn->newArgumentEncoder(5);
         if (_pRTArgEncoder) {
-            _pRTArgBuffer = _pDevice->newBuffer(
-                _pRTArgEncoder->encodedLength(),
-                MTL::ResourceStorageModeShared);
-            _pRTArgBuffer->setLabel(NS::String::string("RT arg buffer", NS::UTF8StringEncoding));
+            for (auto& _pRTArgBuffer : _rtArguments) {
+                _pRTArgBuffer = _pDevice->newBuffer(
+                    _pRTArgEncoder->encodedLength(),
+                    MTL::ResourceStorageModeShared);
+                _pRTArgBuffer->setLabel(NS::String::string("RT arg buffer", NS::UTF8StringEncoding));
+            }
             Con_Printf("RT: argument buffer ready (%lu bytes)\n",
                        (unsigned long)_pRTArgEncoder->encodedLength());
         }
@@ -2757,14 +2771,14 @@ extern "C" void VID_Init(unsigned char *palette) {
     auto* pInterDesc = MTL::TextureDescriptor::texture2DDescriptor(MTL::PixelFormatBGRA8Unorm, vid.width, vid.height, false);
     pInterDesc->setUsage(MTL::TextureUsageRenderTarget | MTL::TextureUsageShaderRead);
     _pIntermediateTexture = _pDevice->newTexture(pInterDesc);
-    // MetalFX Spatial Scaler — upscales software renderer output (320x240 → window res)
+    // MetalFX Spatial Scaler — upscales RT color before HUD composition
     auto* pScalerDesc = MetalFX::SpatialScalerDescriptor::alloc()->init();
-    pScalerDesc->setInputWidth(vid.width); pScalerDesc->setInputHeight(vid.height);
+    pScalerDesc->setInputWidth(rtW); pScalerDesc->setInputHeight(rtH);
     pScalerDesc->setOutputWidth(w); pScalerDesc->setOutputHeight(h);
     pScalerDesc->setColorFormat(MTL::PixelFormatBGRA8Unorm); pScalerDesc->setOutputFormat(MTL::PixelFormatBGRA8Unorm);
     pScalerDesc->setColorProcessingMode(0);
     _pSpatialScaler = pScalerDesc->newSpatialScaler(_pDevice);
-    if (_pSpatialScaler) Con_Printf("MetalFX: Spatial scaler created (%dx%d → %dx%d)\n", vid.width, vid.height, w, h);
+    if (_pSpatialScaler) Con_Printf("MetalFX: Spatial scaler created (%dx%d → %dx%d)\n", rtW, rtH, w, h);
     else Con_Printf("MetalFX: Spatial scaler FAILED — falling back to blit\n");
     // MetalFX Temporal Scaler — upgrades RT output using depth + motion vectors
     auto* pTempDesc = MetalFX::TemporalScalerDescriptor::alloc()->init();
@@ -2779,7 +2793,7 @@ extern "C" void VID_Init(unsigned char *palette) {
     else Con_Printf("MetalFX: Temporal scaler FAILED\n");
     // MetalFX upscaled output texture (window resolution)
     auto* pMFXOutDesc = MTL::TextureDescriptor::texture2DDescriptor(MTL::PixelFormatBGRA8Unorm, w, h, false);
-    pMFXOutDesc->setUsage(MTL::TextureUsageShaderWrite | MTL::TextureUsageShaderRead);
+    pMFXOutDesc->setUsage(MTL::TextureUsageRenderTarget | MTL::TextureUsageShaderWrite | MTL::TextureUsageShaderRead);
     pMFXOutDesc->setStorageMode(MTL::StorageModePrivate);
     _pMFXOutputTexture = _pDevice->newTexture(pMFXOutDesc);
     if (_pMFXOutputTexture) Con_Printf("MetalFX: Output texture created (%dx%d)\n", w, h);
@@ -3079,13 +3093,25 @@ extern "C" void VID_Update(vrect_t *rects) {
         }
     }
 
-    BuildRTXWorld();
     if (dispatch_semaphore_wait(_frameSemaphore, dispatch_time(DISPATCH_TIME_NOW, 1000 * NSEC_PER_MSEC)) != 0) { pPool->release(); return; }
     _currentFrame = (_currentFrame + 1) % MaxFramesInFlight;
     auto* pCurrentIdxTex = _pIndexTextures[_currentFrame];
     auto* pDrawable = (CA::MetalDrawable*)Sys_GetNextDrawable(_pMetalLayer);
     if (!pDrawable) { dispatch_semaphore_signal(_frameSemaphore); pPool->release(); return; }
     
+    // Keep CPU writes to shared argument data separate for each in-flight frame.
+    if (vid_rtx.value || MQ_GetSettings()->mesh_shaders) BuildRTXWorld();
+    auto* _pRTArgBuffer = _rtArguments[_currentFrame];
+    auto* _pInstanceOffsetsBuffer = _instanceOffsets[_currentFrame];
+    const bool trace = vid_rtx.value && _pRTComputeState && _pRTInstancedAS &&
+                       cl.worldmodel && cls.signon == SIGNONS && _pInstanceOffsetsBuffer;
+    const auto mode = MQ_GetSettings()->metalfx_mode;
+    const bool temporal = trace && _pMFXOutputTexture && _pTemporalScaler &&
+                          _pRTDepthTexture && _pRTMotionTexture && mode == MQ_METALFX_TEMPORAL;
+    const bool spatial = trace && _pMFXOutputTexture && _pSpatialScaler && mode == MQ_METALFX_SPATIAL;
+    static bool wasTemporal = false;
+    if (!trace || temporal != wasTemporal) _temporalReset = true;
+    wasTemporal = temporal;
     auto* pCmdCompute = _pCommandQueue->commandBuffer();
     auto* pCmdRender = _pCommandQueue->commandBuffer();
     // Label the command buffers so Instruments / Metal Debugger groups
@@ -3104,7 +3130,7 @@ extern "C" void VID_Update(vrect_t *rects) {
         if (threadIndex == 0) {
             // --- Thread 0: Compute Pass (Raytracing, Denoising, MetalFX) ---
             auto* pPool1 = NS::AutoreleasePool::alloc()->init();
-            if (vid_rtx.value && _pRTComputeState && _pRTInstancedAS) {
+            if (trace) {
                 if (_rtBLASEvent && _rtBLASEventValue > 0) {
                     ((void (*)(id, SEL, id, uint64_t))objc_msgSend)((id)pCmdCompute,
                         sel_registerName("encodeWaitForEvent:value:"), (id)_rtBLASEvent, _rtBLASEventValue);
@@ -3229,7 +3255,7 @@ extern "C" void VID_Update(vrect_t *rects) {
                 memcpy(_prevCamForward, fForward, 16);
                 memcpy(_prevCamRight, fRight, 16);
                 memcpy(_prevCamUp, fUp, 16);
-                _temporalReset = false;
+
                 _reservoirNeedsReset = false;
                 _reservoirCurrent ^= 1;   // this frame's output becomes next frame's history
                 _frameIndex++;
@@ -3332,8 +3358,7 @@ extern "C" void VID_Update(vrect_t *rects) {
                     pBlit->endEncoding();
                 }
 
-                if (_pTemporalScaler && _pMFXOutputTexture && _pRTDepthTexture && _pRTMotionTexture &&
-                    MQ_GetSettings()->metalfx_mode == MQ_METALFX_TEMPORAL) {
+                if (temporal) {
                     static const float haltonX[] = {0.5f, 0.25f, 0.75f, 0.125f, 0.625f, 0.375f, 0.875f, 0.0625f};
                     static const float haltonY[] = {0.333f, 0.667f, 0.111f, 0.444f, 0.778f, 0.222f, 0.556f, 0.889f};
                     int jIdx = _frameIndex % 8;
@@ -3347,12 +3372,21 @@ extern "C" void VID_Update(vrect_t *rects) {
                     _pTemporalScaler->setJitterOffsetY(haltonY[jIdx] - 0.5f);
                     _pTemporalScaler->setReset(_temporalReset);
                     _pTemporalScaler->encodeToCommandBuffer(pCmdCompute);
+                } else if (spatial) {
+                    _pSpatialScaler->setColorTexture(_pRTOutputTexture);
+                    _pSpatialScaler->setOutputTexture(_pMFXOutputTexture);
+                    _pSpatialScaler->encodeToCommandBuffer(pCmdCompute);
                 }
+                _temporalReset = false;
             }
             
             ((void (*)(id, SEL, id, uint64_t))objc_msgSend)((id)pCmdCompute, 
                 sel_registerName("encodeSignalEvent:value:"), (id)_glitchSyncEvent, _glitchSyncValue);
                 
+            if (trace) pCmdCompute->addCompletedHandler([](MTL::CommandBuffer* cmd) {
+                if (cmd->status() == MTL::CommandBufferStatusError) ++gpuErrors;
+                else ++completedRT;
+            });
             pCmdCompute->commit();
             pPool1->release();
         } else if (threadIndex == 1) {
@@ -3383,7 +3417,7 @@ extern "C" void VID_Update(vrect_t *rects) {
                 MTL::RenderPipelineState* pPostFX = GetPostFXPipeline(fcMask);
                 pEnc->setRenderPipelineState(pPostFX ? pPostFX : _pPipelineState);
             }
-            pEnc->setFragmentTexture(pCurrentIdxTex, 0); pEnc->setFragmentTexture(_pPaletteTexture, 1); pEnc->setFragmentTexture(_pRTOutputTexture, 2); pEnc->setFragmentTexture(_pRTDepthTexture, 3);
+            pEnc->setFragmentTexture(pCurrentIdxTex, 0); pEnc->setFragmentTexture(_pPaletteTexture, 1); pEnc->setFragmentTexture((temporal || spatial) ? _pMFXOutputTexture : _pRTOutputTexture, 2); pEnc->setFragmentTexture(_pRTDepthTexture, 3);
             
             struct {
                 float screenBlend[4];
@@ -3534,7 +3568,11 @@ extern "C" void VID_Update(vrect_t *rects) {
             }
 
             pCmdRender->presentDrawable(pDrawable);
-            pCmdRender->addCompletedHandler([](MTL::CommandBuffer* pCmd) { dispatch_semaphore_signal(_frameSemaphore); });
+            pCmdRender->addCompletedHandler([](MTL::CommandBuffer* cmd) {
+                if (cmd->status() == MTL::CommandBufferStatusError) ++gpuErrors;
+                else ++completedFrames;
+                dispatch_semaphore_signal(_frameSemaphore);
+            });
             pCmdRender->commit();
             pPool2->release();
         }
@@ -3580,7 +3618,8 @@ extern "C" void VID_Shutdown(void) {
         _pResidencySet = nullptr;
     }
     if (_pRTArgEncoder) { _pRTArgEncoder->release(); _pRTArgEncoder = nullptr; }
-    if (_pRTArgBuffer)  { _pRTArgBuffer->release();  _pRTArgBuffer  = nullptr; }
+    for (auto& buf : _rtArguments) if (buf) { buf->release(); buf = nullptr; }
+    for (auto& buf : _instanceOffsets) if (buf) { buf->release(); buf = nullptr; }
     if (_pRTFunction)   { _pRTFunction->release();   _pRTFunction   = nullptr; }
 
     // PostFX variant cache: release the specialized pipelines (but not the

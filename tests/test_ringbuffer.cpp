@@ -164,7 +164,23 @@ static void test_concurrent_spsc() {
     CHECK(buf.GetFramesConsumed() == TOTAL, "framesConsumed matches total throughput");
 }
 
+static void test_full_dma() {
+    CircleBuffer buf;
+    buf.Init(16);
+    int16_t samples[] = {1,1,2,2,3,3,4,4};
+    float l[4], r[4];
+    buf.SubmitDMA(samples, 4, 0, 4);
+    CHECK(buf.Read(l,r,4) == 4 && l[0] == 1/32768.f && r[3] == 4/32768.f,
+          "full first mix advances playback");
+    buf.SubmitDMA(samples, 4, 7, 9);
+    CHECK(buf.Read(l,r,4) == 2 && l[0] == 4/32768.f && r[1] == 1/32768.f,
+          "DMA wrap preserves ordering");
+    buf.SubmitDMA(samples, 4, 100, 4);
+    CHECK(buf.Read(l,r,4) == 4, "mixer time reset resumes playback");
+}
+
 int main() {
+    test_full_dma();
     printf("=== CircleBuffer tests ===\n");
     test_wraparound();
     test_underrun();

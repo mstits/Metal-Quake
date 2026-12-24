@@ -54,6 +54,7 @@ jmp_buf 	host_abortserver;
 byte		*host_basepal;
 byte		*host_colormap;
 
+cvar_t host_maxfps = {"host_maxfps", "120", true};
 cvar_t	host_framerate = {"host_framerate","0"};	// set for slow motion
 cvar_t	host_speeds = {"host_speeds","0"};			// set for running times
 
@@ -211,6 +212,7 @@ void Host_InitLocal (void)
 	Host_InitCommands ();
 	
 	Cvar_RegisterVariable (&host_framerate);
+	Cvar_RegisterVariable (&host_maxfps);
 	Cvar_RegisterVariable (&host_speeds);
 
 	Cvar_RegisterVariable (&sys_ticrate);
@@ -508,7 +510,13 @@ qboolean Host_FilterTime (float time)
 {
 	realtime += time;
 
-	if (!cls.timedemo && realtime - oldrealtime < 1.0/72.0)
+	// Preserve the original packet rate for multiplayer and dedicated servers.
+    double limit = host_maxfps.value;
+    if (!(limit >= 10 && limit <= 1000)) limit = 120;
+    if (!cls.demoplayback && (svs.maxclients > 1 || cls.state == ca_dedicated ||
+        (cls.state == ca_connected && !sv.active)) && limit > 72)
+        limit = 72;
+    if (!cls.timedemo && realtime - oldrealtime < 1.0 / limit)
 		return false;		// framerate is too high
 
 	host_frametime = realtime - oldrealtime;
@@ -974,7 +982,7 @@ void Host_Shutdown(void)
 // keep Con_Printf from trying to update the screen
 	scr_disabled_for_loading = true;
 
-	Host_WriteConfiguration (); 
+	if (!COM_CheckParm("-mqbench")) Host_WriteConfiguration ();
 
 	CDAudio_Shutdown ();
 	NET_Shutdown ();
