@@ -6,7 +6,7 @@ All notable changes to this project will be documented in this file.
 
 ### Branch integration and runtime fixes
 
-- Merged `v1.4.0-docs-and-rt` at `a3f9f52` into `main` in `5359e85`. See the [integration record](PROGRESS.md#branch-integration).
+- Merged `v1.4.0-docs-and-rt` at `a3f9f52` into `main` in `5359e85`. Deleted the merged branch from GitHub after confirming all its commits were in `main`. See the [integration record](PROGRESS.md#branch-integration).
 - Fixed full-period DMA submissions, started Core Audio after the first mix and limited the mixer to 48 kHz on higher-rate devices.
 - Connected the selected MetalFX output to the compositor and separated argument buffers and instance offsets across in-flight frames.
 - Fixed first-launch shader archive creation and zero-length scratch allocations caught by Metal API validation.

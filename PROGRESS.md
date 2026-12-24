@@ -2,22 +2,19 @@
 
 ## Branch integration
 
-The Ultra build at [`c9af3c5`](https://github.com/mstits/Metal-Quake/commit/c9af3c5) includes the full history of both GitHub branches present during verification. The feature branch remains available for reference.
+After cleanup, `main` is the only branch on GitHub and the default branch for new work.
 
-| Branch | Revision checked | Integration |
-|---|---|---|
-| `main` | `c9af3c5` | Tested build |
-| `v1.4.0-docs-and-rt` | `a3f9f52` | Merged into `main` by [`5359e85`](https://github.com/mstits/Metal-Quake/commit/5359e85) |
+The branch `v1.4.0-docs-and-rt` was merged into `main` in [`5359e85`](https://github.com/mstits/Metal-Quake/commit/5359e85). Its final commit [`a3f9f52`](https://github.com/mstits/Metal-Quake/commit/a3f9f52) remains in the history of `main`. The remote branch was deleted after verifying it had zero unique commits.
 
-The feature branch had zero unique commits when checked against `main`. To repeat the check against current GitHub heads, run these commands from the repository root.
+To check the published branches and confirm the former branch tip remains in `main`, run the following commands from the repository root.
 
 ```sh
 git fetch origin --prune '+refs/heads/*:refs/remotes/origin/*'
 git ls-remote --heads origin
-git branch -r --no-merged origin/main
+git merge-base --is-ancestor a3f9f522603a6f4137ef5f602f2afec665b7dbce origin/main
 ```
 
-The second command lists the published branches. An empty result from the last command means every fetched branch tip is reachable from the published `main`. A branch can still appear on GitHub after its commits have been merged.
+At cleanup, `git ls-remote` listed only `refs/heads/main`. The ancestry check exits with status 0 when the commit is included.
 
 ## Changes after the merge
 
