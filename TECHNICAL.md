@@ -69,11 +69,11 @@ tearing against a half-finished RT dispatch can't happen.
 ## 1. Hybrid rendering: software + RT + composite
 
 The software renderer's output format (`indexTex`) is an 8-bit palette
-index. Quake palette index **255** is the engine-wide "transparent" color
-and is used as a chromakey. When `vid_rtx 1`:
+index. The RT compositor reserves **254** for the world image. The engine
+uses **255** separately for transparent artwork. The following steps run with `vid_rtx 1` enabled.
 
-- `R_RenderView` skips its 3D draw path and clears the world region of the
-  8-bit framebuffer to palette index 254 (the RT sentinel).
+- `R_RenderView` calls `R_EdgeDrawing` to populate the software depth buffer,
+  then clears the color buffer to palette index 254.
 - The 1996 raster still runs for particles, sprites, and HUD, using the
   software Z-buffer so occlusion against world geometry is correct.
 - The compositor fragment shader reads `indexTex`, and if the index is 254
@@ -162,8 +162,10 @@ the IAS rollout. Caught via that exact symptom.
 ## 3. Argument buffers for the RT dispatch
 
 The six RT device pointers (vertices, indices, triTexInfos, dynLights,
-instanceOffsets, emissiveTris) are encoded into a single argument buffer
-and bound at `[[buffer(5)]]`. Scalar uniforms (camera basis, time,
+instanceOffsets, emissiveTris) share one argument buffer at `[[buffer(5)]]`
+per in-flight frame. The three slots each own their argument buffer and
+instance offsets so the CPU can prepare the next frame while Metal reads
+the previous one. Scalar uniforms (camera basis, time,
 rtQuality, underwaterFlag, emissiveCount, useReSTIR) stay as direct
 `setBytes` at their per-slot positions.
 
@@ -423,14 +425,14 @@ values.
 
 ## 8. Audio
 
-Two audio engines run in parallel. Core Audio handles the classic
-Quake mixer output via a lock-free ring buffer; PHASE handles spatial
-audio with real geometric occlusion.
+Core Audio carries the classic mixer output through a lock-free ring
+buffer. The optional PHASE path receives spatial sound events when the
+engine is available and the user selects PHASE audio mode.
 
 ```mermaid
 flowchart TB
     subgraph Mixer[Quake mixer - snd_dma.c]
-        SFX[Sound effects] --> Paint[SND_PaintChannels]
+        SFX[Sound effects] --> Paint[S_PaintChannels]
         Paint --> SnBuf[sn.buffer interleaved PCM]
     end
 
@@ -461,8 +463,16 @@ flowchart TB
 index to Quake's mixer — `head` alone is a position inside the proxy
 ring, which is a different size than `sn.buffer`.
 
-Sample rate queries the default output device's `kAudioDevicePropertyNominalSampleRate`
-at `SNDDMA_Init` so modern 48 kHz output isn't resampled from 44.1 kHz.
+At startup, `SNDDMA_Init` queries the default device and falls back to
+44.1 kHz if the query fails. The mixer caps its rate at 48 kHz and leaves
+conversion for higher-rate devices to Core Audio. The output unit starts
+after the first mix.
+
+`SubmitDMA` uses the difference between absolute painted frame counts.
+Equal circular positions can describe either zero frames or a full period.
+Counting frames before wrapping prevents the first full buffer from being
+discarded. The callback zero-fills any short read and counts missing frames
+separately from valid samples with zero amplitude.
 
 ### PHASE BSP occluder
 
@@ -576,16 +586,17 @@ flowchart TB
 
 ### Settings persistence
 
-- `Metal_Renderer_Main.cpp` owns `MetalQuakeSettings* MQ_GetSettings()`.
-- `MQ_InitSettings` populates defaults.
-- `MQ_LoadSettings("id1/metal_quake.cfg")` runs at `Host_Init` — parses
-  key/value lines, skipping `//` comments (the comment-line bug caught
-  by `tests/test_settings.cpp` was that `fscanf` aborted on the header).
-- `MQ_SaveSettings` writes all 28 struct fields on shutdown and after
-  Apply-button clicks.
-- The SwiftUI side uses `@AppStorage` keys prefixed `mq_*`;
-  `MQBridge_SyncSettings` reads them into the C struct and pushes into
-  cvars.
+1. `sys_macos.m` initializes defaults and loads `id1/metal_quake.cfg`
+   before `Host_Init`. The renderer allocates RT textures using
+   `metalfx_scale` times the 320×240 software size. Scale 4 gives 1280×960.
+2. `Host_Init` reloads settings from the active game directory.
+   On normal launches, `MQBridge_SyncSettings` overlays existing SwiftUI
+   `mq_*` preferences. The renderer needs a restart to resize RT textures.
+3. `MQ_ApplySettings` updates live console variables. Startup scripts can
+   override values through `config.cfg` and `autoexec.cfg`.
+4. Apply and the normal window-close path save the settings file. The
+   benchmark skips launcher preference synchronization and configuration
+   writes on shutdown. Its test script creates separate temporary files.
 
 ### Console command interplay
 
@@ -649,13 +660,11 @@ executable. Tests that reference `MQ_GetSettings` / `MQ_SaveSettings`
 auto-link `Metal_Renderer_Main.cpp`; others (like the address-compare
 semantics test) are self-contained.
 
-Current coverage:
-
-| Test                  | Lines    | Catches                                      |
-| --------------------- | -------- | -------------------------------------------- |
-| `test_settings.cpp`   | 34 fields| `MQ_Save`/`MQ_Load` round trip + defaults    |
-| `test_addr.cpp`       | 4 cases  | `UDP_AddrCompare` semantics contract         |
-| `test_ringbuffer.cpp` | 3 cases  | `CircleBuffer` wrap-around, underrun, and a 2M-frame concurrent SPSC hand-off (no tears, FIFO order, monotonic `framesConsumed`) |
+| Test | Coverage |
+|---|---|
+| `test_settings.cpp` | 34 settings fields saved and reloaded |
+| `test_addr.cpp` | IPv4 address comparison semantics |
+| `test_ringbuffer.cpp` | Full DMA submission, time reset, wraparound, underrun and concurrent stereo transfer |
 
 The ring-buffer test exercises the lock-free audio hand-off described in
 §8. `CircleBuffer` was extracted into `src/macos/circlebuffer.hpp` so the
@@ -668,12 +677,31 @@ silently dropping every saved setting on load. The line-oriented `fgets`
 
 ---
 
-## 13. Cvar reference
+## 13. Frame pacing and console variables
+
+`Host_FilterTime` defaults to 120 FPS for solo play and limits multiplayer
+to 72 FPS. For `-mqbench` demo playback, `host_maxfps 0` bypasses the cap
+and the one-millisecond simulation floor. The classic `timedemo` command
+has its own timing path.
+
+`MQ_CompletedFrames` counts successful Metal render command buffers.
+The window title samples the counter roughly every half second. For
+benchmarks, `MQ_StartFrameStats` begins collecting GPU end timestamps
+after warmup. The average uses completed frames divided by elapsed time.
+`MQ_ReportGPU` sorts the timestamps, counts the busiest rolling second
+and calculates median and p99 intervals between successive completions.
+The reported total GPU and audio counters include startup and warmup.
+
+The hidden `-mqbench -offscreen` path replaces the window drawable with
+private render targets sized for the backing scale. It skips presentation.
+The [benchmark guide](tests/README.md) lists the supported profiles.
+
 
 New cvars introduced by the Apple Silicon port (beyond Quake's 1996 set):
 
 | Cvar                   | Default | Where                          | Effect                                                        |
 | ---------------------- | ------- | ------------------------------ | ------------------------------------------------------------- |
+| `host_maxfps`          | 120     | `host.c`                       | Solo frame limit, valid values 10–1000                        |
 | `vid_rtx`              | 1       | `vid_metal.cpp`                | Toggle path-tracing world                                     |
 | `r_svgf`               | 0       | `vid_metal.cpp`                | 0 off, 1 reprojection, 2 full variance-guided                 |
 | `r_frameinterp`        | 0       | `vid_metal.cpp`                | MetalFX Frame Interpolation                                   |

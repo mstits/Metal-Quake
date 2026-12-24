@@ -15,8 +15,8 @@ Run these commands from the repository root.
 
 ## Game benchmarks
 
-These runs open a game window and play sound effects through the default
-output. They require a Metal device and a local `id1/pak0.pak` containing
+Windowed runs show the game. Both windowed and offscreen runs play sound
+effects through the default output. They require a Metal device and a local `id1/pak0.pak` containing
 `demo1`. Each invocation creates a directory under `build/benchmark.*`
 for temporary settings, a link to the game data and one log per profile.
 
@@ -33,6 +33,10 @@ MTL_DEBUG_LAYER=1 ./tests/benchmark.sh --stress
 | medium120 | 120 | Medium | Spatial | 0 |
 | ultra120 | 120 | Ultra | Temporal | 2 |
 | stress240 | 240 | Ultra with ReSTIR and split BLAS | Temporal | 2 |
+
+The four profiles above use 640×480 internal RT resolution. The default
+suite runs the first three. `--stress` selects the fourth. For the full
+1280×960 configuration, use `--ultra`.
 
 ### Ultra profile
 
@@ -67,10 +71,15 @@ frame cap during play.
 
 ### Other profiles
 
-For uncapped windowed runs, use `./tests/benchmark.sh --max`. It compares
-medium and ultra at several internal resolutions, then low RT and classic
-software rendering. Use `--fast` for just the last two. The `--tune` suite
-compares 120 FPS profiles with different resolutions and VSync settings.
+| Option | Runs |
+|---|---|
+| `--max` | Uncapped medium at 640×480, 960×720 and 1280×960, Ultra at 960×720 and 1280×960, then the two fast profiles |
+| `--fast` | Uncapped low RT at 320×240 and classic software rendering with Metal composition |
+| `--tune` | Medium at 120 FPS with VSync off at 800×600 and 960×720, then on at 960×720 and 1280×960 |
+
+The `ultra1280` case in `--max` disables scaling and uses SVGF 2. The
+`ultra_all` case in `--ultra` also exercises Temporal MetalFX, ReSTIR,
+split BLAS, interpolation and the additional post-processing effects.
 
 Place `--offscreen` before a suite name to skip window presentation, for
 example `./tests/benchmark.sh --offscreen --fast`. This still plays sound.
@@ -89,3 +98,25 @@ Validation adds overhead, so compare performance with validation disabled.
 
 The default single-player limit is 120. Enter `host_maxfps 72` in the
 console to restore the original limit. Multiplayer remains capped at 72.
+
+
+### Audio checks
+
+1. Run `./tests/benchmark.sh --ultra` and open `ultra_all.log` under the
+   printed log directory. Check the final `CoreAudio` line. A healthy
+   run reports frames consumed, a positive nonzero count and zero missing
+   frames. Missing frames indicate a short read from the mixer queue.
+2. If the counters look healthy but effects are inaudible, check the
+   macOS output device, mute state and volume. In the game console, use
+   `soundinfo` to check the mixer. The defaults are `nosound 0` and
+   `volume 0.7`. Launching with `-nosound` skips sound initialization.
+3. Music is separate. The current build links `src/core/cd_null.c`, so the
+   CD music controls do not play a soundtrack. The tests exercise effects.
+
+### Interpreting the logs
+
+`Target` reports window or offscreen mode, backing dimensions, FPS limit
+and VSync. `MetalFX: internal RT resolution` reports the ray tracer size.
+`Active` records the selected feature flags. Water effects require a
+submerged view. `Pacing` and `Benchmark demo1` cover the measured interval.
+The cumulative `Metal` and `CoreAudio` lines also include startup.

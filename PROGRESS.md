@@ -1,9 +1,56 @@
-# Engineering Progress Report: Quake Apple Silicon Modernization
+# Metal Quake development status
 
-## Session Status: v1.4.0 — Research Backlog Landed
+## Branch integration
+
+The Ultra build at [`c9af3c5`](https://github.com/mstits/Metal-Quake/commit/c9af3c5) includes the full history of both GitHub branches present during verification. The feature branch remains available for reference.
+
+| Branch | Revision checked | Integration |
+|---|---|---|
+| `main` | `c9af3c5` | Tested build |
+| `v1.4.0-docs-and-rt` | `a3f9f52` | Merged into `main` by [`5359e85`](https://github.com/mstits/Metal-Quake/commit/5359e85) |
+
+The feature branch had zero unique commits when checked against `main`. To repeat the check against current GitHub heads, run these commands from the repository root.
+
+```sh
+git fetch origin --prune '+refs/heads/*:refs/remotes/origin/*'
+git ls-remote --heads origin
+git branch -r --no-merged origin/main
+```
+
+The second command lists the published branches. An empty result from the last command means every fetched branch tip is reachable from the published `main`. A branch can still appear on GitHub after its commits have been merged.
+
+## Changes after the merge
+
+| Commit | Changes |
+|---|---|
+| [`e25baf2`](https://github.com/mstits/Metal-Quake/commit/e25baf2) | Fixed full-buffer audio stalls, delayed playback until the first mix, used the selected MetalFX output, and raised the single-player limit to 120 FPS. |
+| [`d712669`](https://github.com/mstits/Metal-Quake/commit/d712669) | Added uncapped demo playback, GPU completion timing and hidden offscreen benchmarks. |
+| [`c9af3c5`](https://github.com/mstits/Metal-Quake/commit/c9af3c5) | Added the 1280×960 Ultra benchmark and corrected motion vectors, interpolation inputs, SSAO depth units and HUD color processing. |
+
+## Verification on M4 Max
+
+The Apple Silicon app built and passed code signature verification. All three unit tests passed. The windowed Ultra run averaged **115.0 FPS** with a best second of **121 FPS**. A separate offscreen run with Metal API validation enabled completed with zero GPU errors. Core Audio received nonzero samples and reported no missing frames during both runs.
+
+See the [measurement details](README.md#performance), [test commands and Ultra settings](tests/README.md) and [renderer and audio architecture](TECHNICAL.md).
+
+### Remaining checks
+
+- Confirm audible effects on the desired physical output, including high-rate USB interfaces. The callback measurements cover a 44.1 kHz output.
+- Check sustained performance across maps, saves and restores. The reported benchmark samples eight seconds of `demo1`.
+- Verify the separate mesh rasterization path independently. Ultra uses ray tracing.
+- Evaluate presentation of interpolated images separately. The current pass encodes an intermediate texture and presents only the original rendered frames.
+
+## Historical reports
+
+The notes below describe earlier versions. Use the sections above for current verification and the [changelog](CHANGELOG.md) for release history.
+
+<details>
+<summary>Earlier development notes through v1.4.0</summary>
+
+## v1.4.0 development notes
 
 **Date:** April 19, 2026
-**Current State:** Every item that 1.3.0 left as "In Motion" or "deferred" is now landed. The four biggest holdovers — SVGF variance-guided denoise, MetalFX Frame Interpolation, BLAS split, ReSTIR DI — are fully wired, and the RT dispatch is now built around a single argument buffer + function-constant-specialized PostFX pipeline. The CoreML ANE path loads a real compiled `MLModel`.
+**Status reported at the time:** Every item that 1.3.0 left as "In Motion" or "deferred" is now landed. The four biggest holdovers — SVGF variance-guided denoise, MetalFX Frame Interpolation, BLAS split, ReSTIR DI — are fully wired, and the RT dispatch is now built around a single argument buffer + function-constant-specialized PostFX pipeline. The CoreML ANE path loads a real compiled `MLModel`.
 
 ### Pipeline at a glance
 
@@ -39,7 +86,7 @@ flowchart LR
 ## v1.3.0 — Honesty + Depth Pass
 
 **Date:** April 19, 2026
-**Current State:** Previous "Shipped" claims in the README that were actually dead code or scaffolding have been either made real or reclassified as In Motion. The engine compiles and runs the same as 1.2.0, with these concrete additions:
+**Status reported at the time:** Previous "Shipped" claims in the README that were actually dead code or scaffolding have been either made real or reclassified as In Motion. The engine compiles and runs the same as 1.2.0, with these concrete additions:
 
 - **GPU Gaussian denoiser**. The prior `MPSGraph` pipeline was dead code — its executables were never compiled, so every call early-returned `-1` and the bilateral à-trous ran alone. Replaced with `MPSImageGaussianBlur` consuming and producing `MTLTexture` directly — no CPU round-trip, no per-frame `malloc/free`, no pixel loops.
 - **Settings persistence**. `MQ_SaveSettings`/`MQ_LoadSettings` are now called from `sys_macos.m` at Host_Init / shutdown, and cover all 28 struct fields instead of the prior 16. Forward-compatible on load (unknown keys skipped).
@@ -127,20 +174,4 @@ Removed 34 dead source files (−20,863 lines):
 - **Null stubs**: `in_null.c`, `snd_null.c`, `vid_null.c`, `sys_null.c`, `net_none.c`
 - **Legacy defines removed**: `GLQUAKE_VERSION`, `D3DQUAKE_VERSION`, `LINUX_VERSION`, `X11_VERSION`
 
-## Current Performance
-
-| Test | Result |
-|------|--------|
-| `timedemo demo1` (e1m1) | ~115 fps (RT + PostFX) |
-| `timedemo demo2` (e1m4) | ~130 fps (RT + PostFX) |
-| Software-only compositing | 200+ fps |
-| Build time | ~8 seconds (incremental: <1s) |
-
-## Build & Run
-
-```bash
-./build.sh
-./quake_metal -window -width 1280 -height 720 +map start
-```
-
-> **Note:** You must provide your own `id1/pak0.pak` (and `pak1.pak` for the full game) in the project root or specify `-basedir`.
+</details>
