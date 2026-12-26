@@ -1,34 +1,30 @@
 # Changelog
 
-All notable changes to this project will be documented in this file.
+The [project status](PROGRESS.md) records the verified build. The [architecture guide](TECHNICAL.md) describes the current implementation. Entries under numbered releases describe changes at the time of release.
 
 ## [Unreleased]
 
-### Branch integration and runtime fixes
+### Gameplay and audio
 
-- Merged `v1.4.0-docs-and-rt` at `a3f9f52` into `main` in `5359e85`. Deleted the merged branch from GitHub after confirming all its commits were in `main`. See the [integration record](PROGRESS.md#branch-integration).
-- Fixed full-period DMA submissions, started Core Audio after the first mix and limited the mixer to 48 kHz on higher-rate devices.
-- Connected the selected MetalFX output to the compositor and separated argument buffers and instance offsets across in-flight frames.
-- Fixed first-launch shader archive creation and zero-length scratch allocations caught by Metal API validation.
-- Added isolated benchmark settings and hidden offscreen rendering. The [test guide](tests/README.md) covers every profile.
+- Raised the default solo limit to 120 FPS and kept multiplayer at or below 72 FPS. The title bar measures completed Metal frames.
+- Fixed full-period DMA submissions and mixer time resets. Core Audio starts after the first mix and the mixer caps its rate at 48 kHz for higher-rate devices.
+- Added the 1280×960 window option and current RT quality to the video menu. Finder launches of the development bundle can locate the project game data.
 
-### Ultra rendering and benchmarks
+### Rendering
 
-- Added a reproducible 1280×960 Ultra profile with windowed and offscreen modes.
-- Fixed pixel-space motion vectors, interpolation input sizes and history resets.
-- Corrected SSAO depth units and applied chromatic offsets before grading to preserve HUD colors.
-- Added the 1280×960 window option and the active ray-tracing quality to the video menu.
-- Added GPU completion timing, Core Audio underrun checks and a 120 FPS single-player limit.
+- Connected the selected MetalFX output to the compositor and separated the argument and offset buffers for each in-flight frame.
+- Corrected motion vectors, temporal history resets, SSAO depth units and chromatic offsets. The interpolation pass now consumes matching RT inputs. Generated images remain outside the presentation path.
+- Added temporal and spatial reuse to ReSTIR. Four fresh candidates can merge with a reprojected reservoir and two neighboring reservoirs from the previous frame.
+- Connected the post-processing pipeline cache to the five feature bits for SSAO, CRT, glass, chromatic offsets and HUD contrast.
+- Fixed shader archive creation on first launch and zero-length scratch allocations found by Metal validation.
 
-### Added
+### Build, verification and documentation
 
-- **ReSTIR temporal + spatial reservoir reuse** — `r_restir` is now true ReSTIR DI, not per-frame RIS. Per-pixel reservoirs persist across frames in ping-pong private device buffers (16 bytes/pixel). Each frame streams 4 fresh emissive candidates, then merges the motion-reprojected reservoir from the previous frame (temporal, `M` clamped to 20) and two neighbor reservoirs from the previous-frame buffer (spatial, `M` clamped to 8), re-evaluating each merged sample's target function at the current shading point. Converges with a single shadow ray per pixel. Reservoirs store the emissive-list slot (not a global triangle index) and reset for one frame on map load, so a stale entry can never index geometry out of bounds.
-- **PostFX pipeline-variant cache wired** — `GetPostFXPipeline(mask)` lazily builds and caches a compositor pipeline specialized for a 5-bit function-constant mask (SSAO / CRT / Liquid Glass / chromatic aberration / high-contrast HUD), selected per-frame from current settings. Disabled stages are now dead-code-eliminated by the Metal compiler instead of runtime-branched per pixel. The all-on variant aliases the existing default pipeline, so the common path never rebuilds.
-- **`CircleBuffer` concurrency test** (`tests/test_ringbuffer.cpp`) — wrap-around, underrun, and a 2,000,000-frame single-producer/single-consumer stress test verifying no torn frames, FIFO order, and a monotonic `framesConsumed`. The class moved to `src/macos/circlebuffer.hpp` so it can be tested without linking Core Audio.
-
-### Changed
-
-- **Header-aware incremental build** — `build.sh` now consumes clang `-MMD` depfiles, so an object rebuilds when any header it includes changes, not just when its own source file is touched. Previously, editing a shared header (`quakedef.h`, `Metal_Settings.h`, …) silently produced a stale binary. The Swift launcher also rebuilds when its bridging header changes.
+- Added header dependency tracking for native objects and bridging-header checks for the Swift launcher.
+- Extended the audio queue tests to cover full DMA periods, wraparound, mixer resets and concurrent producer and consumer traffic.
+- Added windowed and hidden offscreen demo benchmarks, GPU timing summaries, audio counters and the [1280×960 Ultra profile](tests/README.md#ultra-profile).
+- Updated the README, architecture diagrams, engineering notes and test instructions. The [measurement record](PROGRESS.md#benchmark-record) separates gameplay, screenshot capture and offscreen runs.
+- Merged `v1.4.0-docs-and-rt` at `a3f9f52` in `5359e85`. Removed the remote branch after [verifying its history](PROGRESS.md#branch-integration) was present on `main`.
 
 ---
 
@@ -39,17 +35,17 @@ All notable changes to this project will be documented in this file.
 - **BLAS refit path** — when the frame's triangle count matches the previous frame's, the per-frame BLAS update now uses `refitAccelerationStructure` instead of rebuilding from scratch. 3–5× faster on Apple Silicon for stable-topology frames.
 - **Split world/entity BLAS** behind `r_rt_split_blas`. World BLAS is built once per map (cache keyed on worldmodel pointer + surface count) and reused; entity BLAS rebuilds per frame for moving geometry. The shader now always traverses an `instance_acceleration_structure` with a per-instance offsets buffer, so the single-BLAS fallback is a 1-instance IAS wrapping the unified BLAS — no shader fork.
 - **ReSTIR DI** behind `r_restir`. Per-pixel weighted reservoir importance sampling over a CPU-side emissive-triangle list (built from the atlas' brightest texels via 8×8 grid-sample). 4 candidates per pixel, RIS-weighted selection feeding the shadow-ray probe.
-- **Argument buffer consolidation**. RT ray dispatch now binds a single `MTLArgumentEncoder`-populated buffer at slot 5 holding the 6 device pointers previously passed one-slot-at-a-time (skins atlas, entities, motion vectors, emissive list, reservoirs, instance offsets). Per-frame encode cost is a cache-line write; shader decode is zero overhead.
+- **Argument buffer consolidation** — the RT dispatch binds vertices, indices, triangle metadata, dynamic lights, instance offsets and emissive indices through one argument buffer at slot 5.
 - **PostFX function constants** — 5 `MTLFunctionConstantValues` (`fc_ssao`, `fc_crt`, `fc_liquidglass`, `fc_chroma`, `fc_hc_hud`) let the compositor fragment pipeline compile out disabled stages rather than runtime-branch. Default pipeline binds all 5 to true; infrastructure in place for cache-keyed specialized variants.
-- **CoreML `MLModel` load at init** — `MQ_Denoiser.mlmodelc` / `MQ_RealESRGAN.mlmodelc` are loaded with `MLComputeUnitsAll` so they run on the ANE. `scripts/create_coreml_models.py` ships deterministic multi-layer conv networks (soft-Gaussian residual denoiser; bilinear 4× + unsharp 3×3 upscaler) as the baked weights; drop in a trained Real-ESRGAN checkpoint to override.
+- **Core ML model loading** — initialization attempts to load the compiled placeholder models with `MLComputeUnitsAll`. The runtime selects the compute device.
 - **`vid_vsync`** cvar (0=uncapped, 1=display sync). Hot-applied via `CAMetalLayer.displaySyncEnabled` on the main thread.
 - **`vid_fullscreen`** cvar. Flips the window through `-[NSWindow toggleFullScreen:]`; the collection behavior is set to `NSWindowCollectionBehaviorFullScreenPrimary` at window creation.
 - **`MQBridge_ToggleCvar`** for the launcher to flip bool cvars atomically without relying on a legacy `toggle` console command.
 - **Launcher header bar** gains **Screenshot** and **Fullscreen** buttons.
 - **Launcher Settings bottom bar** gains **Reset Defaults** — mirrors `MQ_InitSettings`' values on the Swift side.
 - **GPU command / encoder labels** (`MQ.RT+Compose`, `RT.Raytrace`, `SVGF.Reproject`, `SVGF.Variance`, `Denoise.Atrous`, `BLAS Build`/`BLAS Refit`) so Instruments and the Metal Debugger group work under readable names.
-- **SVGF full variance-guided path** — separate `svgfVariance` compute kernel + RG16Float moments + R16Float variance textures. `r_svgf 2` enables the variance-aware bilateral modulation; `r_svgf 1` keeps the older reprojection-only path.
-- **MetalFX Frame Interpolation** fully wired through `MQ_FrameInterp.m` (an ObjC shim that imports `<MetalFX/MetalFX.h>`). Creates a real `MTLFXFrameInterpolator`, encodes a synthesized middle frame between each render, blits the result back into a prev-frame history texture. Gated behind `r_frameinterp`.
+- **SVGF variance estimation** — `r_svgf 1` enables temporal reprojection. Mode 2 adds a variance kernel and R16Float output. The bilateral filter does not currently consume this output.
+- **MetalFX Frame Interpolation** — added an optional encode path through `MQ_FrameInterp.m`. The synthesized texture is available for profiling.
 - **MTLResidencySet** (macOS 15+) via `MQ_Residency.m` — texture atlas and meshlet buffer are pinned as resident across frames.
 - **RT water refraction** — Snell's-law refracted secondary ray samples underwater geometry with depth-attenuated fog; Fresnel Schlick mixes reflection vs refraction.
 - **Underwater volumetric fog** when the listener is submerged, with hash-noise density, distinct from the open-air fog curve.
@@ -120,7 +116,7 @@ All notable changes to this project will be documented in this file.
 - **EDR/HDR Output**: Extended Dynamic Range for XDR displays. Highlight expansion allows bright pixels to exceed 1.0 (up to 2.0 peak).
 - **Video Options Menu**: 12-item in-game settings panel: Resolution, Raytracing, MetalFX (OFF/Spatial/Temporal), Denoise, SSAO, EDR/HDR, Sensitivity, Auto-aim, CRT Mode, Liquid Glass, Underwater FX, Apply.
 - **PostFX Pipeline**: Extensible `PostFXUniforms` struct with 12 fields for hot-toggleable GPU shader effects.
-- **CoreML ANE Models**: Placeholder denoiser and Real-ESRGAN upscaler loading on Apple Neural Engine.
+- **Core ML models** — added placeholder denoiser and texture upscaler loading.
 - **Settings Persistence**: All rendering features saved/loaded from `id1/metal_quake.cfg`.
 
 ### Changed
@@ -142,7 +138,7 @@ All notable changes to this project will be documented in this file.
 ### Fixed
 
 - **Water Area Freeze**: Disabled software `D_WarpScreen` path which generated edges with corrupt `u` values creating circular linked lists in `R_InsertNewEdges`.
-- **CoreML Model Missing**: Both `.mlmodelc` assets now present and loading on ANE.
+- **Core ML assets** — included both compiled placeholder model bundles.
 
 ---
 

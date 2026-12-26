@@ -1,174 +1,72 @@
-# Metal Quake development status
+# Metal Quake project status
+
+The current baseline is the [Ultra implementation at c9af3c5](https://github.com/mstits/Metal-Quake/commit/c9af3c5) on `main`. The documentation commits that follow it describe that build. The changes since v1.4.0 are tracked as [unreleased](CHANGELOG.md#unreleased).
+
+[Run the game](README.md#build) · [Architecture](TECHNICAL.md) · [Repeat the benchmarks](tests/README.md) · [Open checks](#remaining-checks)
+
+## What works in the tested build
+
+| Area | Evidence | Limit |
+|---|---|---|
+| App | Apple Silicon bundle built and passed strict signature verification | Distribution signing and notarization need separate verification |
+| Gameplay | A local player entered `start.bsp` and the demo ran on `e1m3.bsp` | Short runs do not cover a full campaign |
+| Rendering | The windowed Ultra run completed 1,027 RT passes and 1,042 render frames including startup | RT passes and presented images are different counters |
+| GPU validation | A separate offscreen Ultra run completed with Metal API validation enabled and zero reported GPU errors | Validation overhead affects timing |
+| Sound effects | Core Audio consumed nonzero samples at 44.1 kHz with zero missing frames | The counters end at the callback |
+| Unit tests | Settings serialization, address comparison and the audio queue passed | These tests use no live GPU, server or playback device |
+
+## Benchmark record
+
+M4 Max, `demo1`, 1280×960 Ultra, 2560×1920 backing target, no engine cap, VSync off. Each run used a one-second warmup followed by eight measured seconds. The following timings exclude Metal API validation.
+
+| Run | Average FPS | Best second | Median interval | p99 interval |
+|---|---:|---:|---:|---:|
+| Windowed | 115.0 | 121 | 8.34 ms | 15.89 ms |
+| Windowed with captures | 108.1 | 121 | 8.34 ms | 18.50 ms |
+| Offscreen | 202.6 | 231 | 4.72 ms | 6.97 ms |
+
+```mermaid
+flowchart TD
+    Demo["Same demo and Ultra configuration"] --> Mode{"Measurement path"}
+    Mode -->|Window| Drawable["Acquire drawable and present"]
+    Mode -->|Offscreen| Texture["Render into a private texture"]
+    Drawable --> Timing["Count completed Metal frames"]
+    Texture --> Timing
+    Timing --> Report["Average FPS, busiest second and frame intervals"]
+```
+
+The highest offscreen rate describes work completed without window presentation. The windowed result best represents the tested gameplay setup. The GPU encoded an interpolation texture, but that texture did not add a presented frame. See [how timing works](TECHNICAL.md#frame-pacing-and-measurements).
+
+## Remaining checks
+
+- **Gameplay and physics.** Compare movement, jumping and collisions at 72 and 120 FPS on the same map. Complete a level transition, save, reload and check the next map for stale history.
+- **Visual quality.** Compare the RT and software paths. Check stationary and moving objects, HUD edges, underwater transitions and bright emissive areas. Exercise mesh shading separately with RT disabled.
+- **Audio.** Confirm audible effects on built-in speakers and a high-rate USB interface. Check PHASE positioning and output changes independently of callback counts. CD music playback remains unimplemented.
+- **Controllers and services.** Verify trigger profiles against actual weapon IDs, launcher visibility on supported systems, LAN discovery, a two-machine game, SharePlay and Game Center authentication.
+- **Rendering work still open.** The variance texture is generated but unused by the bilateral filter. Interpolated images are encoded without presentation. The BGRA8 output limits highlight range. The bundled models are placeholders.
 
 ## Branch integration
 
-After cleanup, `main` is the only branch on GitHub and the default branch for new work.
+At cleanup, GitHub listed only `main`. The feature branch `v1.4.0-docs-and-rt` ended at [a3f9f52](https://github.com/mstits/Metal-Quake/commit/a3f9f52). Merge [5359e85](https://github.com/mstits/Metal-Quake/commit/5359e85) preserved its complete history. The remote branch was removed after checking it contained no unique commits.
 
-The branch `v1.4.0-docs-and-rt` was merged into `main` in [`5359e85`](https://github.com/mstits/Metal-Quake/commit/5359e85). Its final commit [`a3f9f52`](https://github.com/mstits/Metal-Quake/commit/a3f9f52) remains in the history of `main`. The remote branch was deleted after verifying it had zero unique commits.
+| Revision | Work |
+|---|---|
+| [e25baf2](https://github.com/mstits/Metal-Quake/commit/e25baf2) | Full-period audio submission, MetalFX output, in-flight buffers and solo frame limit |
+| [d712669](https://github.com/mstits/Metal-Quake/commit/d712669) | Uncapped demo timing, completion timestamps and hidden benchmarks |
+| [c9af3c5](https://github.com/mstits/Metal-Quake/commit/c9af3c5) | Ultra profile, motion vectors, interpolation, depth conversion and HUD color |
+| [652c902](https://github.com/mstits/Metal-Quake/commit/652c902) | Published branch cleanup record |
 
-To check the published branches and confirm the former branch tip remains in `main`, run the following commands from the repository root.
+To verify the remote branch list and the merged tip from a local checkout, run the following commands.
 
 ```sh
 git fetch origin --prune '+refs/heads/*:refs/remotes/origin/*'
 git ls-remote --heads origin
+git branch -r --no-merged origin/main
 git merge-base --is-ancestor a3f9f522603a6f4137ef5f602f2afec665b7dbce origin/main
 ```
 
-At cleanup, `git ls-remote` listed only `refs/heads/main`. The ancestry check exits with status 0 when the commit is included.
-
-## Changes after the merge
-
-| Commit | Changes |
-|---|---|
-| [`e25baf2`](https://github.com/mstits/Metal-Quake/commit/e25baf2) | Fixed full-buffer audio stalls, delayed playback until the first mix, used the selected MetalFX output, and raised the single-player limit to 120 FPS. |
-| [`d712669`](https://github.com/mstits/Metal-Quake/commit/d712669) | Added uncapped demo playback, GPU completion timing and hidden offscreen benchmarks. |
-| [`c9af3c5`](https://github.com/mstits/Metal-Quake/commit/c9af3c5) | Added the 1280×960 Ultra benchmark and corrected motion vectors, interpolation inputs, SSAO depth units and HUD color processing. |
-
-## Verification on M4 Max
-
-The Apple Silicon app built and passed code signature verification. All three unit tests passed. The windowed Ultra run averaged **115.0 FPS** with a best second of **121 FPS**. A separate offscreen run with Metal API validation enabled completed with zero GPU errors. Core Audio received nonzero samples and reported no missing frames during both runs.
-
-See the [measurement details](README.md#performance), [test commands and Ultra settings](tests/README.md) and [renderer and audio architecture](TECHNICAL.md).
-
-### Remaining checks
-
-- Confirm audible effects on the desired physical output, including high-rate USB interfaces. The callback measurements cover a 44.1 kHz output.
-- Check sustained performance across maps, saves and restores. The reported benchmark samples eight seconds of `demo1`.
-- Verify the separate mesh rasterization path independently. Ultra uses ray tracing.
-- Evaluate presentation of interpolated images separately. The current pass encodes an intermediate texture and presents only the original rendered frames.
+An empty third result means every fetched remote branch tip is reachable from `origin/main`. The last command returns status 0 if the former tip remains in the published history.
 
 ## Historical reports
 
-The notes below describe earlier versions. Use the sections above for current verification and the [changelog](CHANGELOG.md) for release history.
-
-<details>
-<summary>Earlier development notes through v1.4.0</summary>
-
-## v1.4.0 development notes
-
-**Date:** April 19, 2026
-**Status reported at the time:** Every item that 1.3.0 left as "In Motion" or "deferred" is now landed. The four biggest holdovers — SVGF variance-guided denoise, MetalFX Frame Interpolation, BLAS split, ReSTIR DI — are fully wired, and the RT dispatch is now built around a single argument buffer + function-constant-specialized PostFX pipeline. The CoreML ANE path loads a real compiled `MLModel`.
-
-### Pipeline at a glance
-
-```mermaid
-flowchart LR
-    SW[Software renderer<br/>320×240 chromakey] --> COMP[Compositor<br/>function-const PostFX]
-    RT[RT compute<br/>IAS + arg buffer] --> RESTIR[ReSTIR DI<br/>reservoir select]
-    RESTIR --> SVGF[SVGF reproject + variance]
-    SVGF --> DENOISE[Bilateral à-trous<br/>2 passes]
-    DENOISE --> COMP
-    COMP --> UP[MetalFX<br/>Spatial / Temporal]
-    UP --> FI[Frame Interp<br/>r_frameinterp]
-    FI --> DISPLAY[Drawable]
-```
-
-### v1.4.0 additions
-
-- **SVGF variance-guided path** — separate `svgfVariance` compute kernel feeding RG16F moments + R16F variance. `r_svgf 2` enables full variance modulation of the bilateral stop function; `r_svgf 1` keeps the reprojection-only path.
-- **MetalFX Frame Interpolation** end-to-end via `MQ_FrameInterp.m` (ObjC shim importing `<MetalFX/MetalFX.h>` since the vendored metal-cpp doesn't carry the header). Creates `MTLFXFrameInterpolator`, encodes the synthesized middle frame, blits into a prev-frame history. Gated behind `r_frameinterp`.
-- **Split world/entity BLAS** behind `r_rt_split_blas`. World BLAS cached per-map, entity BLAS refit per-frame, both wrapped in a 2-instance IAS. Single-BLAS path is now just a 1-instance IAS — shader stays single-path with an `instanceOffsets` buffer.
-- **ReSTIR DI** behind `r_restir`. CPU-side emissive-triangle list (built by 8×8 grid-sampling the atlas per triangle for any texel in the emissive palette range), 4-candidate weighted reservoir per pixel.
-- **Argument buffers** — 6 device pointers (skins, entities, motion vectors, emissive list, reservoirs, instance offsets) packed into a single `MTLArgumentEncoder`-populated buffer at slot 5, with `useResource:` annotations so the ray kernel sees them as resident.
-- **PostFX function constants** — 5 `MTLFunctionConstantValues` compile disabled stages out instead of runtime-branching.
-- **CoreML `MLModel` load path** — `MQ_Denoiser.mlmodelc` / `MQ_RealESRGAN.mlmodelc` load with `MLComputeUnitsAll`, run on the ANE when input shape is 320×240. `scripts/create_coreml_models.py` bakes deterministic conv-network weights as the default; trained Real-ESRGAN checkpoints drop in place.
-- **MTLResidencySet** (macOS 15+) via `MQ_Residency.m` — atlas + meshlet buffers pinned as resident across frames.
-- **Modifier-key routing**: `NSEventTypeFlagsChanged` handler restores Shift/Ctrl/Option transitions so `_`, `~`, and modifier binds fire correctly.
-- **View-section launcher sliders**: FOV / gamma / HUD scale exposed and hot-applied.
-- **`mq_info` / `dumpcvars` console commands**.
-- **`showfps` overlay** with 0.25s smoothing.
-- **Underwater volumetric fog** + **RT water refraction** (Snell + Fresnel Schlick).
-- **Test harness** (`tests/run.sh`) — settings round-trip and UDP address-compare tests; the first caught a real `fscanf` bug in the settings loader.
-
-## v1.3.0 — Honesty + Depth Pass
-
-**Date:** April 19, 2026
-**Status reported at the time:** Previous "Shipped" claims in the README that were actually dead code or scaffolding have been either made real or reclassified as In Motion. The engine compiles and runs the same as 1.2.0, with these concrete additions:
-
-- **GPU Gaussian denoiser**. The prior `MPSGraph` pipeline was dead code — its executables were never compiled, so every call early-returned `-1` and the bilateral à-trous ran alone. Replaced with `MPSImageGaussianBlur` consuming and producing `MTLTexture` directly — no CPU round-trip, no per-frame `malloc/free`, no pixel loops.
-- **Settings persistence**. `MQ_SaveSettings`/`MQ_LoadSettings` are now called from `sys_macos.m` at Host_Init / shutdown, and cover all 28 struct fields instead of the prior 16. Forward-compatible on load (unknown keys skipped).
-- **PHASE BSP occluder**. Walks `cl.worldmodel->surfaces`, fan-triangulates every non-sky/non-liquid face into an `MDLMesh`, and attaches a `PHASEOccluder` so sound geometry actually matches world geometry. Listener environment also drives a distance-model swap (water/slime/lava/air) so submerged sounds attenuate faster.
-- **Network driver**. `StartReceiving` now extracts the remote endpoint into a `qsockaddr` so the engine can tell peers apart. `UDP_CheckNewConnections` dequeues from a pending-connection ring fed by the `nw_listener` callback. `UDP_OpenSocket` binds a local port instead of returning a virtual ID.
-- **Controller polish**. Weapon-switch edge reprograms DualSense adaptive-trigger profile; gyro aim integrated when a motion sensor is present (`joy_gyro_*` cvars); battery-level warnings throttled to once per minute.
-- **Core Audio ring buffer**. Added monotonic `framesConsumed` so `SNDDMA_GetDMAPos` reports the DMA buffer's play cursor in the right units; prior code returned the proxy ring buffer's head, which has a different size than `sn.samples`.
-- **Per-event autoreleasepool** around the macOS event pump — input-heavy frames no longer accumulate autorelease objects until `Host_Frame`.
-- **Mesh-shader LOD** gated on `lodNearDistance`/`lodFarDistance` uniforms — meshlets beyond the near threshold emit every *k*-th triangle, capped at 4× reduction.
-- **SVGF scaffolding**. History texture + temporal-reprojection compute kernel, gated by `r_svgf` cvar. Variance-aware weights are the remaining SVGF half.
-- **MetalFX Frame Interpolation** availability detection via `objc_getClass("MTLFXFrameInterpolator")`; `r_frameinterp` cvar registered. Full encode wiring pending (vendored metal-cpp lacks the header; runtime path works).
-- **Cleanups**. `_blasEvent` no longer leaks on every process launch; per-frame vertex/index buffers grow-and-reuse instead of `release()` + `newBuffer()` churn; `Info.plist` carries full version metadata; `build.sh` applies `-fobjc-arc` to `.m` files (previously only `.mm`); `CMakeLists.txt` sources synced with `build.sh`.
-
-## v1.2.0 — PostFX Pipeline Complete
-
-**Date:** April 2, 2026
-**State:** Full 12-stage GPU post-processing pipeline, MetalFX spatial + temporal upscaling, SSAO, EDR/HDR, CoreML ANE inference (see note above), and 12-item in-game settings menu. Legacy platform code (3dfx, OpenGL, DOS, X11) removed. Engine runs at 120+ fps with all effects active on Apple Silicon.
-
-## Major Architectural Updates
-
-### 1. Hybrid Rendering Pipeline (Metal RT)
-
-- **Hardware Raytracing**: Full Metal RT pass for world geometry, entities, and brush models.
-  - **Texture Atlas**: BSP textures + entity skins packed into a single GPU atlas with animation support.
-  - **Entity Rendering**: Alias models (monsters, items, weapons) and brush entities (doors, lifts) rendered per-frame with proper transforms and UV mapping.
-  - **Dynamic Lights**: `cl_dlights[]` extracted and shadow-tested in the RT shader.
-  - **1-Bounce GI**: Stochastic path-traced global illumination with cosine-weighted hemisphere sampling.
-- **Chromakey Compositing**: Software renderer bypasses 3D when RT enabled; Metal compositor blends RT world behind software HUD.
-- **Quality Gating**: RT quality setting controls shadow ray and GI bounce dispatch. LOW = BSP lightmap only, MEDIUM+ = full shadow + GI.
-
-### 2. Post-Processing Pipeline (12 stages)
-
-All effects run in a single fragment shader pass with zero-cost branching when disabled:
-
-| # | Stage | Controls |
-|---|-------|----------|
-| 1 | Underwater Warp | `underwater_fx` + BSP leaf type |
-| 2 | Bloom & Adaptive Sharpen | Always on |
-| 3 | Film Grain | Always on (2% intensity) |
-| 4 | ACES Tonemapping | Always on |
-| 5 | Color Grading | Always on |
-| 6 | Cinematic DoF | Autofocus on RT depth |
-| 7 | Cinematic Vignette | Always on |
-| 8 | SSAO | `ssao_enabled` |
-| 9 | Screen Blends | Quake cshift system |
-| 10 | CRT Scanlines | `crt_mode` |
-| 11 | Liquid Glass HUD | `liquid_glass_ui` |
-| 12 | EDR/HDR Output | `edr_enabled` |
-
-### 3. Dynamic Resolution & Upscaling
-
-- **Fixed Internal Resolution**: Software renderer at stable 320×240 for classic HUD proportions.
-- **MetalFX Spatial**: 320×240 → 1280×960 upscale.
-- **MetalFX Temporal**: 640×480 → 1280×960 with Halton(2,3) jitter, RT depth + motion vectors.
-- **GPU Bilateral Denoiser**: 3-pass À-trous wavelet filter with edge-aware depth stop function.
-- **12-Item Video Menu**: Resolution, RT, MetalFX, Denoise, SSAO, EDR, Sensitivity, Auto-aim, CRT, Liquid Glass, Underwater FX, Apply.
-
-### 4. Apple Ecosystem Integration
-
-| Module | Status | Init Location |
-|--------|--------|---------------|
-| **Settings** (`Metal_Renderer_Main.cpp`) | ✅ Live — init/load/save/apply | `Host_Init` / `Host_WriteConfiguration` |
-| **PHASE Audio** (`MQ_PHASE_Audio.m`) | ✅ Live — listener + source updates per-frame | `Host_Init` / `S_Update` / `S_StartSound` |
-| **CoreML Pipeline** (`MQ_CoreML.m`) | ✅ Models loaded on ANE | `VID_Init` (after Metal device) |
-| **Game Center** (`MQ_Ecosystem.m`) | ✅ Auth fires on launch | `Host_Init` |
-| **Sound Spatializer** (`MQ_Ecosystem.m`) | ✅ Live — per-frame update | `Host_Frame` |
-| **SwiftUI Launcher** (`MetalQuakeLauncher.swift`) | ✅ Compiled — macOS 26+ | `build.sh` (swiftc) |
-
-### 5. High-Performance Platform Layer
-
-- **Unlimited Framerate**: 120+ FPS with full PostFX pipeline on Apple Silicon.
-- **ARM64 Alignment**: All unaligned access traps resolved.
-- **Thread-Safe Audio**: Atomic `CircleBuffer` bridge between Quake mixer and Core Audio.
-- **Raw Mouse Input**: CGEvent deltas via `Sys_Tahoe_Input.mm` with 8kHz support.
-- **Game Controller**: `GCExtendedGamepad` with adaptive triggers and Core Haptics.
-
-### 6. Legacy Code Removal
-
-Removed 34 dead source files (−20,863 lines):
-
-- **DOS drivers**: `vid_vga.c`, `vid_ext.c`, `vid_svgalib.c`, `vgamodes.h`, `snd_gus.c`, `cd_audio.c`
-- **OpenGL renderer**: `gl_draw.c`, `gl_mesh.c`, `gl_model.c/h`, `gl_refrag.c`, `gl_rlight.c`, `gl_rmain.c`, `gl_rmisc.c`, `gl_rsurf.c`, `gl_screen.c`, `gl_test.c`, `gl_warp.c`, `gl_warp_sin.h`, `glquake.h`, `glquake2.h`
-- **Serial networking**: `net_ser.c/h`, `net_comx.c`, `mplib.c`, `mplpc.c`
-- **X11 driver**: `vid_x.c`
-- **Null stubs**: `in_null.c`, `snd_null.c`, `vid_null.c`, `sys_null.c`, `net_none.c`
-- **Legacy defines removed**: `GLQUAKE_VERSION`, `D3DQUAKE_VERSION`, `LINUX_VERSION`, `X11_VERSION`
-
-</details>
+The [earlier development notes](https://github.com/mstits/Metal-Quake/blob/652c902/PROGRESS.md#historical-reports) preserve the original observations through v1.4.0. Use the [changelog](CHANGELOG.md) for the release timeline.

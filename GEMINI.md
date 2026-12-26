@@ -1,62 +1,62 @@
-# Gemini CLI: Engineering Lessons & Architecture Notes
+# Metal Quake engineering notes
 
-## 1. Project Structure Modernization (April 2026)
+This file records implementation constraints and review checks for contributors. The [technical guide](TECHNICAL.md) describes the data flow. Use the [test guide](tests/README.md) to reproduce a run.
 
-- **Decoupling Strategy**: Engine core (`src/core`) must remain platform-agnostic C11 code. All Apple-specific frameworks (Metal, Core Audio, CoreML) should reside in `src/macos`.
-- **Legacy Cleanup**: Standard Quake ports often include DOS/Linux packaging scripts (`.spec.sh`, etc.) and x86 assembly headers (`asm_i386.h`). These should be aggressively purged in an Apple Silicon port to reduce "noise" during symbol search.
-- **Transitive Header Dependencies**: Critical engine headers like `draw.h` and `vid.h` are often included by core logic. When moving files, ensure these are accessible via `-I` flags rather than relative paths to maintain "GPL-clean" boundaries.
+## 1. Build the same target you plan to test
 
-## 2. GPU Rendering Optimizations (Item 3 Failures)
+Use `./build.sh` from the project root for the signed development bundle. Check the build log as well as the exit code. The script can skip a failed Swift or standalone shader compilation and can continue after a signing warning.
 
-- **Alignment Bottleneck**: The `TriTexInfo` structure used in the raytracing kernel is highly sensitive to alignment. Even with manual padding, expanding this struct to handle GPU-side animation caused "grey screen" regressions. 
-- **Indexing Stability**: Quake's world geometry indexing is based on primitive IDs that map directly to the `TriTexInfo` buffer. Moving animation resolution to the GPU requires 100% synchronization between the CPU's texture frame state and the GPU's uniform `time` value.
-- **Chromakey Reliability**: The hybrid compositor uses palette index **255** for the 3D bypass. Any shader change that affects palette lookup or background clearing can break the "hole" through which the Metal world is visible.
+- Keep engine simulation and protocol code in `src/core`. Platform frameworks and the AppKit loop live in `src/macos`.
+- Check `build.sh` when adding a translation unit. The CMake source list differs from the app build.
+- Inspect the inline Metal sources in `vid_metal.cpp` when changing the active RT kernel or compositor. The standalone `.metal` files also pass through the build script.
+- Keep local game data, raw models, test logs, captures, Finder metadata and app bundles out of source commits.
 
-## 3. High-Frequency Input (M3+)
+## 2. Preserve indexed composition
 
-- **Mouse Polling**: On M3+ hardware, `CGEvent` deltas provide significantly higher precision than standard `NSEvent` loops. 
-- **Warp Survival**: Using raw deltas allows the engine to ignore system-level mouse acceleration and "warping" constraints, which is essential for consistent sensitivity at high framerates.
+The RT sentinel is **254**. Preserve the software depth pass before clearing color, then draw sprites, particles and HUD elements. If the HUD appears over a blank world, check the index upload, fragment texture 2, the RT pipeline and the current IAS. Test both `vid_rtx 0` and `vid_rtx 1`.
 
-## 4. Hardware Mesh Shaders (M3+)
+## 3. Keep dimensions and units explicit
 
-- **Integrated Pipeline**: The pipeline must support `MTL::MeshRenderPipelineDescriptor` with object, mesh, and fragment stages. 
-- **Meshlet Extraction**: Quake's BSP surfaces must be clustered into meshlets (max 64 vertices / 126 triangles) for efficient rasterization.
-- **Culling Efficiency**: Per-meshlet culling in the object shader provides a significant performance boost over traditional vertex processing for high-density maps.
+The software buffer is 320×240. RT scale multiplies those dimensions at startup. Window points, backing pixels and RT pixels can all differ. Rebuild dependent textures and scalers together when changing allocation logic. The hidden benchmark uses the screen backing scale because an unpresented drawable can be zero-sized.
 
-## 5. IAS/BLAS Architectural Failure (Global vs. Local Indexing)
+Motion is a pixel offset from the current hit to its previous projection. Depth is distance divided by 100000. Apply conversions once at each consumer. Test a stationary camera, a pan, a map transition and a water boundary after changes.
 
-- **The Indexing Trap**: In Metal Raytracing, `primitive_id` is local to the hit Bottom-Level Acceleration Structure (BLAS). 
-- **Metadata Mismatch**: Because the engine uses a unified `TriTexInfo` buffer, splitting geometry into multiple BLAS objects (e.g., Static World vs. Dynamic Entities) causes the shader to look up incorrect metadata for any instance with an `instance_id > 0`.
-- **The "Broken pastelle" Visuals**: This failure manifests as incorrect texture offsets and missing geometry, as the shader attempts to read world-load metadata for entity triangles.
-- **Robustness Decision**: For this specific hybrid architecture, rebuilding a single, unified BLAS every frame is the most reliable way to maintain the 1:1 mapping between `primitive_id` and the metadata buffers without introducing a complex indirection layer.
-\n## 6. Machine Learning / CoreML (MPSGraph) Refactor\n\n- **MPSGraph Tensor API**: When migrating from standard CoreML `MLModel` wrappers to native Metal 4 Tensor APIs (`MPSGraph`), avoid using `compileWithDevice:makeExecutable:` as it is not an available selector on macOS 14+ for `MPSGraph`. Instead, you can execute the graph directly via `runWithCommandBuffer:inputs:results:executionDescriptor:`.\n- **MPSNDArray Data Extraction**: The underlying data from `MPSGraphTensorData`'s `mpsndarray` cannot be accessed via a `.data` property. It must be explicitly copied to a buffer using `[ndarray readBytes:ptr strideBytes:nil]`.
+## 4. Protect in-flight data
 
-## 7. Hardware Mesh Shaders & metal-cpp Integration
+`VID_Update` rotates through three slots. Keep mutable argument buffers, instance offsets and indexed uploads separate across slots. Preserve the semaphore release on early exits and completion. Compute and render encoding can overlap on the CPU. The render command buffer still waits for the compute signal before sampling world color.
 
-- **String Loading Without Foundation**: When loading external `.metal` files from within C++ code (via `metal-cpp`), avoid standard Foundation APIs like `NS::String::stringWithContentsOfFile` as they are often undefined or excluded from minimalist C++ headers. Standard C++ `<fstream>` reading into an `NS::String::string(content.c_str(), NS::UTF8StringEncoding)` is robust.
-- **Meshlet Descriptor Pipeline**: The `MTL::MeshRenderPipelineDescriptor` setup requires specifying three distinct shader stages (Object, Mesh, and Fragment). `metal-cpp` fully supports this starting from Metal 3 headers, avoiding the need for Objective-C bridging when wiring up high-poly meshlet clustering.
+An empty shader archive needs a valid descriptor. Scratch size queries can return zero, so the renderer requests at least 256 bytes. Use Metal API validation on a fresh benchmark directory to exercise both cases.
 
-## 8. GameController & Adaptive Triggers
+## 5. Translate local primitive IDs
 
-- **Quake Key_Event Bridging**: To bridge macOS `GCController` events to Quake's legacy `Key_Event(int key, qboolean down)` state machine, maintain a static boolean struct of the previous frame's button states and only dispatch `Key_Event` when `curr != prev`.
-- **DualSense APIs**: To use DualSense-specific features (like `GCDualSenseAdaptiveTrigger`) on macOS 11.3+ without risking linker errors or missing symbols on older OS versions, dynamically check `[controller.physicalInputProfile isKindOfClass:NSClassFromString(@"GCDualSenseGamepad")]` and suppress the availability warnings using `#pragma clang diagnostic ignored "-Wunguarded-availability-new"`.
-- **Weapon-Aware Resistance**: Map Quake's `cl.stats[STAT_ACTIVEWEAPON]` bitflags to specific `setModeWeaponWithStartPosition` or `setModeVibrationWithStartPosition` configurations to provide distinct trigger pulls for the Shotgun, Nailgun, and Rocket Launcher.
+A hit's `primitive_id` is local to its bottom-level acceleration structure. Combine it with `instanceOffsets[instance_id]` before accessing global indices or `TriTexInfo`. Check primary, reflected, refracted and GI hits.
 
-## 9. Parallel Command Encoding (GCD)
+- Unified mode uses a zero base.
+- Split mode uses zero for the world and the world triangle count for entities.
+- The current implementation still builds or refits unified geometry before choosing the IAS path. Profile both modes before claiming a speedup.
+- If a CPU struct changes, compare stride, alignment and every field with the inline shader declaration. Rebuild and test maps containing animated models.
 
-- **Multiple Command Buffers**: Apple Silicon GPUs excel when fed by multiple cores. Splitting the monolithic engine loop by allocating multiple `MTLCommandBuffer` instances and encoding them concurrently via `dispatch_apply` yields significant performance gains.
-- **GPU Thread Synchronization**: When generating independent compute and render command buffers simultaneously, it is critical to enforce execution order on the GPU. Using an `MTLSharedEvent`, the compute buffer can call `encodeSignalEvent:value:` while the render buffer uses `encodeWaitForEvent:value:` prior to its render pass. This guarantees "Glitch-Stable" rendering, preventing the UI from composite tearing against a half-finished raytracing or upscaling dispatch.
+## 6. Separate optional processing paths
 
-## 10. Apple PHASE Spatial Audio Integration
+`r_svgf 2` computes variance. The current bilateral dispatch reads color and depth. Adding variance-guided weights requires an explicit shader input and binding. `neural_denoise` normally selects the bilateral path. `MQ_MPS_DENOISE=1` selects the optional Gaussian implementation when available.
 
-- **Deferred Asset Binding**: The PHASE (`Physical Audio Spatialization Engine`) framework will throw unrecoverable internal exceptions if you attempt to play `PHASESoundEvent` instances without properly registering the backing assets. Do not assign an uninitialized `PHASESource` to a listener.
-- **Raw PCM Wrapping**: To feed a retro engine's raw software-mixed PCM data (e.g., Quake's 11kHz/8-bit `.wav` cache) into PHASE, you must bridge it via `AVAudioPCMBuffer`. First, convert the raw 8-bit or 16-bit integer data into `AVAudioPCMFormatFloat32` arrays.
-- **Mixer Parameter Association**: A `PHASESoundEvent` does not automatically attach to a `PHASESource` even if the source is added to the engine's root object. You must allocate a `PHASESpatialMixerDefinition` (with a unique string identifier) inside the node graph, and then explicitly bind the `PHASESource` and `PHASEListener` to that definition at runtime using `[PHASEMixerParameters addSpatialMixerParametersWithIdentifier:source:listener:]`.
+`coreml_textures` affects atlas processing. The bundled placeholder models and a successful model load do not establish trained inference or Neural Engine execution. Frame interpolation also has a limited scope. It encodes a texture without presenting additional frames.
 
-## 11. Zero-Stutter Shader Caching (`MTLBinaryArchive`)
-- **Implicit Caching**: Modern `metal-cpp` on macOS 14+ natively integrates with `MTLBinaryArchive`. By simply creating an archive and setting it on the pipeline descriptors (`setBinaryArchives`), the driver automatically caches the JIT-compiled shaders.
-- **Serialization**: Calling `serializeToURL` immediately after pipeline generation writes the JIT cache to disk. On the next launch, loading this URL allows the driver to skip compilation, removing micro-stutters during level loads.
+## 7. Check input and audio on devices
 
-## 12. Apple Game Mode & Network.framework
-- **Opting In**: Game Mode is activated by ensuring the compiled binary is packaged inside a `.app` bundle with an `Info.plist` that explicitly declares `<key>LSApplicationCategoryType</key><string>public.app-category.games</string>`. This reduces Bluetooth latency for controllers and prioritizes GPU threads.
-- **Multipath UDP**: By simply passing `nw_multipath_service_interactive` into `nw_parameters_set_multipath_service` during the setup of `Network.framework` sockets, UDP packets can seamlessly transition between Ethernet and Wi-Fi channels, creating a dramatically more stable multiplayer connection.\n
+The controller bridge translates buttons into key events. Confirm current key bindings and compare numeric weapon cases with `IT_*` constants in `quakedef.h` before changing adaptive-trigger or haptic mappings. Exercise launcher focus, mouse capture and modifier release after switching applications.
+
+The mixer tracks stereo frames while the DMA cursor counts individual samples. Test full-period writes, wraparound and mixer resets. Core Audio callback counters cannot confirm physical output, PHASE positioning or device switching.
+
+## 8. Review a change
+
+```sh
+./build.sh
+./tests/run.sh
+codesign --verify --deep --strict build/Quake.app
+git diff --check
+```
+
+For rendering changes, use `./tests/benchmark.sh --ultra` and repeat with `MTL_DEBUG_LAYER=1 ./tests/benchmark.sh --offscreen --ultra`. Both play sound. Record the commit, hardware, profile, target, cap, VSync, validation state, average FPS, peak second and p99 interval. Compare equivalent runs.
+
+Update the relevant diagram in [TECHNICAL.md](TECHNICAL.md), public behavior in [README.md](README.md), reproduction steps in [tests/README.md](tests/README.md) and release notes in [CHANGELOG.md](CHANGELOG.md). Keep historical results tied to the revision that produced them.
